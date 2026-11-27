@@ -14,6 +14,7 @@ from PyQt6.QtWidgets import (
 )
 
 from . import catalog as cat
+from .arrivals import DAYS as ARRIVED_DAYS
 from .catalog import CatalogNode, catalog_fold, display_title, media_is_video
 from .metadata import split_cast, stream_id
 from .net import LogoLoader
@@ -42,6 +43,7 @@ HERO_EVERY_MS = 9000
 # seções da barra lateral: chave, rótulo, ícone, caminho no catálogo
 SECTIONS = [
     ("home", "Início", "home", None),
+    ("arrived", "Chegaram agora", "sparkle", None),
     ("sports", "Jogos", "ball", None),
     ("live", "Ao vivo", "live", (cat.LIVE,)),
     ("movies", "Filmes", "film", (cat.MOVIES,)),
@@ -1640,6 +1642,7 @@ class BrowsePage(QWidget):
             if key == "adult" or (kids and key in ("radios", "live")):
                 visible = visible and not kids
             self.nav_btns[key].setVisible(visible)
+        self.nav_btns["arrived"].setVisible(bool(self._arrived_items()))
         self.refresh()
         if first:
             self.home_scroll.verticalScrollBar().setValue(0)
@@ -1766,6 +1769,7 @@ class BrowsePage(QWidget):
                 seen_titles.add(path[:3])
             cont.append(ch)
         rows.append(("Continuar assistindo", cont, None, False))
+        rows.append(("Chegaram agora", self._arrived_items()[:ROW_MAX], ("__arrived",), False))
         got = [c for c, st, _p in win.offline.entries() if st == "concluido"]
         rows.append(("Baixados · assista sem internet", got, None, False))
         for title, items in win.recommender.rows():   # pelo seu gosto (recommend.py)
@@ -1923,6 +1927,8 @@ class BrowsePage(QWidget):
             self._check_nav(state[1])
         elif kind == "mylist":
             self._show_mylist()
+        elif kind == "arrived":
+            self._show_arrived()
         elif kind == "downloads":
             self._show_downloads()
         elif kind == "sports":
@@ -1963,6 +1969,8 @@ class BrowsePage(QWidget):
             return
         if key == "mylist":
             return self._go(("mylist",))
+        if key == "arrived":
+            return self._go(("arrived",))
         if key == "downloads":
             return self._go(("downloads",))
         if key == "sports":
@@ -1976,6 +1984,8 @@ class BrowsePage(QWidget):
         path = tuple(path)
         if path == ("__mylist",):
             return self._go(("mylist",))
+        if path == ("__arrived",):
+            return self._go(("arrived",))
         node = self.catalog.node(path)
         if node is None:
             return
@@ -1999,6 +2009,33 @@ class BrowsePage(QWidget):
         sec.model.set_items(self.allowed(items))
         self.stack.setCurrentWidget(sec)
         self.nav_btns["mylist"].setChecked(True)
+
+    def _arrived_items(self):
+        return self.win.arrivals.items(self.catalog)
+
+    def _show_arrived(self):
+        """Filmes e séries que entraram na assinatura nos últimos dias, os mais novos primeiro."""
+        items = self._arrived_items()
+        sec = self.section
+        sec.title.setText("Chegaram agora")
+        sec.count.setText(f"   {len(items)} filmes e séries dos últimos {ARRIVED_DAYS} dias" if items
+                          else "   Conferindo o que chegou na sua assinatura…")
+        sec.chips1.hide()
+        sec.chips2.hide()
+        sec.grid_wide.hide()
+        sec.grid.show()
+        sec.grid.setProperty("ctx", "Chegaram agora")
+        sec.model.set_items(self.allowed(items))
+        self.stack.setCurrentWidget(sec)
+        self.nav_btns["arrived"].setChecked(True)
+
+    def refresh_arrivals(self):
+        """As datas do "Chegaram agora" chegaram: mostra o botão e atualiza a tela aberta."""
+        self.nav_btns["arrived"].setVisible(bool(self._arrived_items()))
+        if self.state == ("arrived",):
+            self._show_arrived()
+        elif self.state == ("home",):
+            self.refresh()
 
     def back(self):
         if not self.history:

@@ -10,3 +10,6 @@ build/
 *.spec
 iptvplayer.log*
 queda.log
+player_config.*.json
+player_config.bak
+downloads.json

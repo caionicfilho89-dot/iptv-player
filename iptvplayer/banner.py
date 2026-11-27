@@ -199,6 +199,8 @@ class TodayBanner(QFrame):
         lt = time.localtime(now)
         midnight = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday + 1, 0, 0, 0, 0, 0, -1))
         games = [(g, c) for g, c in win.sport_games() if not g.replay]
+        if any(c for _g, c in games):
+            games = [(g, c) for g, c in games if c]   # só o que dá para assistir (o resto fica na Agenda)
         today = [(g, c) for g, c in games if g.start < midnight]
         label = "hoje"
         if not today:                     # acabaram os de hoje: mostra os de amanhã

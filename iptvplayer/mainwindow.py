@@ -28,6 +28,7 @@ from . import sources as src
 from . import xtream
 from . import youtube
 from . import catalog as cat
+from .arrivals import Arrivals
 from . import sports
 from . import recap
 from .recommend import Recommender
@@ -80,6 +81,7 @@ TV_VOLUME_SCALE = 0.4        # cada ponto do volume do PC mexe 0,4 no da TV (100
 TV_VOLUME_MAX = 60
 TV_SLEEP_SECONDS = 60        # "dormir quando o filme acabar": tempo para cancelar antes de o PC dormir
 VOD_REFRESH = 3 * 86400      # filmes e séries de uma conta Xtream são baixados de novo depois de 3 dias
+ARRIVED_REFRESH = 86400      # em "Chegaram agora" o catálogo de filmes e séries é conferido 1× por dia
 MAX_CONSECUTIVE_FAILS = 25   # evita loop infinito pulando canais
 LIST_MAX_AGE = 86400          # atualização automática das listas (1× por dia)
 UPDATE_CHECK_EVERY = 12 * 3600
@@ -111,6 +113,7 @@ def version_tuple(s):
 
 class MainWindow(QMainWindow):
     _library_built = pyqtSignal(object)  # biblioteca da tela Início montada numa tarefa
+    _arrivals_ready = pyqtSignal()       # datas do "Chegaram agora" baixadas (numa tarefa)
     _missed_ready = pyqtSignal(str)      # resumo do "O que eu perdi?" pronto (feito numa tarefa)
 
     def __init__(self, cfg=None):
@@ -175,6 +178,7 @@ class MainWindow(QMainWindow):
         self._banner_tag = ""
         self.links = LinkIndex()     # outros links do mesmo canal, para quando um cair
         self.newch = NewChannels()   # canais que chegaram nas últimas atualizações
+        self._arrived_fetched = set()  # catálogos de filmes/séries já baixados nesta sessão p/ "Chegaram agora"
         self.explored = ExploredSet()
         self.stream = None           # (url, opções) realmente tocando; pode ser um link alternativo
         self.yt = youtube.Resolver(self)  # lives do YouTube: o yt-dlp acha o vídeo, o VLC toca
@@ -205,6 +209,8 @@ class MainWindow(QMainWindow):
             self.goals.start()
         self._lib_building = False
         self._library_built.connect(self._on_library_built)
+        self.arrivals = Arrivals()
+        self._arrivals_ready.connect(lambda: self.home.refresh_arrivals())
         self._guide_known = {}       # url -> o canal tem programação no guia (sobe nas fileiras)
 
         self.instance = vlc.Instance(["--no-video-title-show", "--network-caching=1500", "--quiet",
@@ -688,6 +694,8 @@ class MainWindow(QMainWindow):
         m.addAction(icon("star", "text", 16), "Favoritos", lambda: self.open_category(src.FAV_KEY))
         m.addAction(icon("clock", "text", 16), "Recentes", lambda: self.open_category(src.RECENT_KEY))
         m.addAction(icon("sparkle", "text", 16), "Novos", lambda: self.open_category(src.NEW_KEY))
+        if src.vod_keys(self.cfg["custom_sources"]):
+            m.addAction(icon("film", "text", 16), "Chegaram agora", lambda: self.open_category(src.ARRIVED_KEY))
         m.exec(self.home_menu_btn.mapToGlobal(QPoint(0, self.home_menu_btn.height() + 4)))
 
     def _more_menu(self):
@@ -837,6 +845,8 @@ class MainWindow(QMainWindow):
             self.scan_btn.hide()   # testar centenas de milhares de links de uma conta pode bloqueá-la
             self.meta.start(catalog.channels)
         self.home.set_catalog(self.catalog)
+        if catalog is not None and self.arrivals.due():
+            self.arrivals.refresh([s["url"] for s in self.cfg["custom_sources"]], self._arrivals_ready.emit)
         if catalog is not None:
             QTimer.singleShot(20000, self._daily_tip)
             # depois de abrir tudo: calcula (só as novas) as sinopses para a busca pelo sentido
@@ -1069,6 +1079,8 @@ class MainWindow(QMainWindow):
             add(src.FAV_KEY, "Favoritos", "star")
             add(src.RECENT_KEY, "Recentes", "clock")
             add(src.NEW_KEY, f"Novos ({len(self.newch)})" if len(self.newch) else "Novos", "sparkle")
+            if src.vod_keys(self.cfg["custom_sources"]):
+                add(src.ARRIVED_KEY, "Chegaram agora", "film")
             entries = src.builtin_entries()
             emap = {k: (k, label, ic) for k, label, ic in entries}
             shown = set()
@@ -1151,6 +1163,8 @@ class MainWindow(QMainWindow):
             return [Channel.from_dict(f) for f in self.cfg["recents"]]
         if key == src.NEW_KEY:
             return self.newch.channels()
+        if key == src.ARRIVED_KEY:
+            return self._arrived_channels()
         if key not in self.playlists:
             path = src.file_for(key, self.cfg["custom_sources"])
             if path is None:
@@ -1168,6 +1182,35 @@ class MainWindow(QMainWindow):
                 QTimer.singleShot(0, self._reload_epg)
         return self.playlists[key][0]
 
+    def _arrived_channels(self):
+        """Filmes e séries que entraram nas contas Xtream nos últimos dias, os mais novos primeiro."""
+        custom = self.cfg["custom_sources"]
+        now = time.time()
+        cutoff = now - src.ARRIVED_DAYS * 86400
+        items, stale = [], []
+        for key in src.vod_keys(custom):
+            path = src.file_for(key, custom)
+            if path is None:
+                stale.append(key)
+                continue
+            if key not in self.playlists:
+                try:
+                    self.playlists[key] = parse_m3u(path)
+                except OSError:
+                    self.playlists[key] = ([], {})
+            chans = self.playlists[key][0]
+            # cópia antiga, ou baixada antes do Pudim guardar a data (uma vez por sessão, p/ não repetir sem fim)
+            no_dates = bool(chans) and not any(c.added for c in chans)
+            if now - path.stat().st_mtime > ARRIVED_REFRESH or (no_dates and key not in self._arrived_fetched):
+                stale.append(key)
+            label = "Filmes" if key.endswith("/filmes") else "Séries"
+            items += [replace(c, group=label) for c in chans if c.added >= cutoff]
+        if stale and not self.downloader.running:
+            self._arrived_fetched.update(stale)
+            QTimer.singleShot(0, lambda: self.update_lists(stale))
+        items.sort(key=lambda c: -c.added)
+        return items
+
     def _select_category(self, key, from_nav=False):
         if self.cfg["kids"] and key not in self.cfg["kids_cats"] and key != THEME_PREFIX + "infantil":
             key = self.cfg["kids_cats"][0]
@@ -1182,7 +1225,7 @@ class MainWindow(QMainWindow):
         self.catalog_path = None
         # conta Xtream: testar milhares de links de uma conta paga pode bloqueá-la
         account = src.custom_source(key, self.cfg["custom_sources"])
-        paid = bool(account and xtream.is_api_url(account["url"]))
+        paid = bool(account and xtream.is_api_url(account["url"])) or key == src.ARRIVED_KEY
         if paid and self.scanner.running:
             self.scanner.stop()
         self.scan_btn.setEnabled(not paid)
@@ -1229,7 +1272,9 @@ class MainWindow(QMainWindow):
                         and (not grp or c.group == grp)
                         and not (hide and self.status_of(c.url) == "dead")]
         mode = self.cfg["sort_mode"]
-        if mode == "brasil":
+        if self.category == src.ARRIVED_KEY and mode != "name":
+            pass  # "Chegaram agora" fica na ordem de chegada (mais novos primeiro)
+        elif mode == "brasil":
             # ordenação estável: canais do Brasil sobem para o topo, o resto mantém a ordem original
             self.visible.sort(key=lambda c: not is_brazilian(c))
         elif mode == "stable":
@@ -1286,6 +1331,9 @@ class MainWindow(QMainWindow):
             txt = "Sem favoritos ainda — use a estrela ★"
         if not self.all_channels and self.category == src.NEW_KEY:
             txt = "Nenhum canal novo nos últimos 3 dias"
+        if not self.all_channels and self.category == src.ARRIVED_KEY:
+            txt = ("Conferindo o catálogo da sua conta…" if self.downloader.running
+                   else f"Nenhum filme ou série novo nos últimos {src.ARRIVED_DAYS} dias")
         self.count_lbl.setText(txt)
 
     def _select_current_in_view(self):
@@ -1379,8 +1427,8 @@ class MainWindow(QMainWindow):
             except OSError:
                 pass
         self.playlists.pop(key, None)
-        if key == self.category:
-            self._select_category(key, from_nav=None)
+        if key == self.category or (src.is_vod_key(key) and self.category == src.ARRIVED_KEY):
+            self._select_category(self.category, from_nav=None)
             if key in src.FAST_KEYS and not self.scanner.running:
                 self._toggle_scan()  # lista nova de serviço grátis: descobre logo o que está no ar
         if key not in {k for k, *_ in src.builtin_entries()} and not key.startswith(src.CUSTOM_PREFIX):

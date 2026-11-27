@@ -13,6 +13,7 @@ from datetime import datetime
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
+from .m3u import is_brazilian
 from .paths import EPG_CACHE
 
 MAX_AGE = 12 * 3600          # baixa o guia de novo a cada 12h
@@ -27,6 +28,40 @@ def norm(name):
     s = re.sub(r"\[.*?\]|\(.*?\)", " ", s)
     s = re.sub(r"\b(hd|fhd|uhd|sd|4k|h265|tv|canal|channel|brasil|brazil)\b", " ", s)
     return re.sub(r"[^a-z0-9]", "", s)
+
+
+_GUIDE_CC_RE = re.compile(r"\.([a-z]{2})$", re.I)         # "DAZN.1.pt" -> pt
+_LIST_CC_RE = re.compile(r"^\s*\[([a-z]{2,3})\]", re.I)    # "[FR] DAZN 1" -> fr
+_CC_ALIASES = {"usa": "us", "uk": "gb", "eua": "us", "bra": "br"}
+# grupo "Canais | França" -> fr (listas que separam os canais por país)
+_COUNTRY_WORDS = {"portugal": "pt", "franca": "fr", "estados unidos": "us", "eua": "us", "usa": "us",
+                  "africa do sul": "za", "espanha": "es", "italia": "it", "alemanha": "de", "reino unido": "gb",
+                  "inglaterra": "gb", "argentina": "ar", "mexico": "mx", "chile": "cl", "colombia": "co",
+                  "uruguai": "uy", "paraguai": "py", "peru": "pe", "canada": "ca", "holanda": "nl", "belgica": "be",
+                  "turquia": "tr", "india": "in", "japao": "jp", "polonia": "pl", "grecia": "gr", "arabe": "ae",
+                  "brasil": "br"}
+
+
+def guide_country(cid):
+    """País pelo id do canal no guia ("DAZN.1.pt" -> "pt"), ou ""."""
+    m = _GUIDE_CC_RE.search(cid or "")
+    return m.group(1).lower() if m else ""
+
+
+def channel_country(ch):
+    """País do canal da lista (tvg-country, "[FR] ..." no id/nome ou o grupo "Canais | França"), ou ""."""
+    if ch.country:
+        return ch.country.lower()
+    for text in (ch.tvg_id, ch.name):
+        m = _LIST_CC_RE.match(text or "")
+        if m:
+            cc = m.group(1).lower()
+            return _CC_ALIASES.get(cc, cc[:2])
+    for part in (ch.group or "").split("|")[1:]:
+        w = unicodedata.normalize("NFKD", part).encode("ascii", "ignore").decode().lower().strip()
+        if w in _COUNTRY_WORDS:
+            return _COUNTRY_WORDS[w]
+    return ""
 
 
 def parse_time(s):
@@ -72,7 +107,16 @@ class EpgManager(QObject):
             key = g.ids.get(ch.tvg_id.split("@")[0].lower())
         if not key:
             n = norm(ch.name)
-            key = g.names.get(n) if n else None
+            if n:
+                # pelo nome, só vale guia do mesmo país: o "DAZN 1" de Portugal não é o DAZN 1 do Brasil,
+                # e "SPORT TV+" (pt) e "Canal+ Sport" (fr) viram o mesmo nome depois de normalizar
+                cc = channel_country(ch)
+                # sem país marcado: "Canais | DAZN" (listas que só marcam os estrangeiros) ou nome/grupo do Brasil
+                if not cc and ((ch.group or "").lower().startswith("canais") or is_brazilian(ch)):
+                    cc = "br"
+                ids = g.name_ids.get(n) or ([g.names[n]] if n in g.names else [])
+                ok = [i for i in ids if not cc or not guide_country(i) or guide_country(i) == cc]
+                key = next((i for i in ok if g.progs.get(i)), ok[0] if ok else None)
         self._match[ch.url] = key
         return key
 
@@ -128,7 +172,7 @@ class EpgManager(QObject):
         # o mesmo nome pode aparecer em vários canais do guia: fica com o que tem programação
         for n, ids in g.name_ids.items():
             g.names[n] = next((i for i in ids if g.progs.get(i)), ids[0])
-        g.name_ids = {}
+        # name_ids fica: com o mesmo nome em países diferentes, a busca escolhe o do país do canal
         self._loaded.emit(g)
 
     @staticmethod

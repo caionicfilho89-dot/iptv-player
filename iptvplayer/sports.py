@@ -50,6 +50,13 @@ LIVE_PREFIX_RE = re.compile(r"^\s*\(?\s*(ao vivo|live|en vivo)\s*\)?\s*[-–:]\s
 VS_RE = re.compile(r"^(?:(?P<comp>[^:]{2,70}?):\s*)?(?P<a>[^:]{2,50}?)\s+(?:x|X|vs\.?|VS\.?|versus)\s+(?P<b>[^:]{2,50}?)$")
 NOT_TEAM_RE = re.compile(r"^(x|ii|iii|xx|xxi|\d+)$", re.I)
 PAREN_RE = re.compile(r"\s*\(([^()]{1,30})\)\s*$")
+# guias dos canais grátis com propaganda (Plex, Pluto, Samsung…): só passam lutas e jogos antigos do arquivo,
+# mesmo quando o guia diz "ao vivo"
+FAST_GUIDE_RE = re.compile(r"(^|\.)(plex|pluto|plutotv|samsung|samsungtvplus|roku|xumo|tubi|stirr|distro|"
+                           r"localnow|vizio|frndly|tcl|lgchannels)(\.|$)", re.I)
+# menos que isso no guia é chamada, resumo ou vinheta, não a partida (lutas e tênis podem ser curtos)
+MIN_MINUTES = {"luta": 8, "tenis": 20}
+MIN_MINUTES_DEFAULT = 40
 NOT_GAME_RE = re.compile(r"\b(antevisao|pre-jogo|pre jogo|pos-jogo|pos jogo|resumo|melhores momentos|compacto|"
                          r"bastidores|analise|debate|magazine|highlights)\b")
 
@@ -165,8 +172,10 @@ def find_games(guide, start, end, channel_names=None):
             if e <= start or s >= end or " x " not in f" {title.lower()} " and " vs" not in title.lower():
                 continue
             g = parse_title(title, desc, cname)
-            if g is None:
+            if g is None or e - s < MIN_MINUTES.get(g.sport, MIN_MINUTES_DEFAULT) * 60:
                 continue
+            if FAST_GUIDE_RE.search(cid):
+                g.live, g.replay = False, True
             g.start, g.stop = s, e
             prev = games.get(g.key)
             if prev is None:

@@ -6,8 +6,9 @@ from . import xtream
 from .paths import BASE, LIST_CACHE
 
 IPTV_ORG = "https://iptv-org.github.io/iptv/"
-FAV_KEY, RECENT_KEY, NEW_KEY = "__fav", "__recent", "__new"
-SPECIAL_KEYS = (FAV_KEY, RECENT_KEY, NEW_KEY)
+FAV_KEY, RECENT_KEY, NEW_KEY, ARRIVED_KEY = "__fav", "__recent", "__new", "__arrived"
+SPECIAL_KEYS = (FAV_KEY, RECENT_KEY, NEW_KEY, ARRIVED_KEY)
+ARRIVED_DAYS = 30  # "Chegaram agora": filmes e séries que entraram nas contas Xtream nestes últimos dias
 CUSTOM_PREFIX = "custom:"
 
 FREE_TV = "https://raw.githubusercontent.com/Free-TV/IPTV/master/playlist.m3u8"
@@ -155,6 +156,11 @@ VOD_PARTS = [("filmes", "Filmes", "film"), ("series", "Séries", "layers")]
 
 def vod_parts(src):
     return VOD_PARTS if xtream.is_api_url(src["url"]) else []
+
+
+def vod_keys(custom_sources):
+    """Categorias de filmes e séries de todas as contas Xtream do usuário."""
+    return [custom_key(s, part) for s in custom_sources for part, *_ in vod_parts(s)]
 
 
 def custom_key(src, part=""):
