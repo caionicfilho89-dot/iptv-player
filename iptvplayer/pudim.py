@@ -174,6 +174,8 @@ class PudimWindow(MainWindow):
 
     # --- tocar
     def play(self, ch, *args, **kwargs):
+        if ch is not None and self.open_web(ch, ch.url):
+            return
         if _recorded(ch) and ch.kind != "series":
             stream = kwargs.get("stream")
             url = stream[0] if isinstance(stream, (tuple, list)) and stream else ch.url
@@ -188,6 +190,8 @@ class PudimWindow(MainWindow):
         return super().play(ch, *args, **kwargs)
 
     def play_ondemand(self, item, url, info="", start=None, live=None, playlist=None):
+        if self.open_web(item, url):
+            return
         self._edge_pending = None
         self._checkpoint(force=True)
         self._last_failed = None

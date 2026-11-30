@@ -27,6 +27,7 @@ from . import catchup
 from . import sources as src
 from . import xtream
 from . import youtube
+from . import weblinks
 from . import catalog as cat
 from .arrivals import Arrivals
 from . import sports
@@ -1639,9 +1640,20 @@ class MainWindow(QMainWindow):
             self._info(f"Vou lembrar de pular a abertura dessa série (⏭ {self._fmt_clock(int(target))}).", 5)
 
     # ================================================================ reprodução
+    def open_web(self, ch, url):
+        """Item que é página de site (Apple TV, Prime Video…): abre no navegador. True se abriu."""
+        if not weblinks.is_web_page(url):
+            return False
+        log.info("Abrindo no navegador: %s — %s", getattr(ch, "name", ""), url)
+        QDesktopServices.openUrl(QUrl(url))
+        self._info(f"🌐 “{getattr(ch, 'name', '')}” abre no site — abri no navegador.", 5)
+        return True
+
     def play(self, ch, auto=False, force=False, stream=None):
         """stream = (url, opções) de um link alternativo; sem ele usa o link da lista (ou o que já substituiu)."""
         if ch is None:
+            return
+        if self.open_web(ch, ch.url):
             return
         self._close_trailer()
         if ch.kind == "series":
@@ -1708,6 +1720,8 @@ class MainWindow(QMainWindow):
         """Toca algo com começo e fim: filme, episódio ou programa que já passou (catch-up).
         item: o que aparece como tocando (item.url é a chave para continuar de onde parou);
         live: canal ao vivo do botão "ao vivo"; playlist: próximos episódios [(item, info)]."""
+        if self.open_web(item, url):
+            return
         self._close_trailer()
         if self.tvcast.active:   # mandando pra TV: o filme/episódio escolhido vai para a TV
             if not self.tvcast.start_vod(item, url, start or 0):
@@ -3315,7 +3329,7 @@ class MainWindow(QMainWindow):
             for c in chans:
                 if c.url not in seen:
                     seen.add(c.url)
-                    if c.url not in self.scan_progress:
+                    if c.url not in self.scan_progress and not weblinks.is_web_page(c.url):
                         targets.append(c)
         if not resuming:
             self.scan_progress.begin()
