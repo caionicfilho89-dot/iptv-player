@@ -4112,6 +4112,8 @@ class MainWindow(QMainWindow):
             self._open_stream(self.stream)
 
     def _on_tvcast_status(self, text, color):
+        if hasattr(self, "home"):
+            QTimer.singleShot(0, self.home.update_now_btn)   # "Passando na TV" na barra lateral
         if not text:
             self.cfg.save()   # onde parou no filme da TV
             self.tv_btn.setChecked(False)

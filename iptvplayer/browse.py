@@ -1453,7 +1453,8 @@ class BrowsePage(QWidget):
             label = b.property("label")
             b.setText("" if compact else "   " + label)
             b.setToolTip(label if compact else "")
-        self.now_btn.setText("" if compact else "   Assistindo agora")
+        self._compact_side = compact
+        self.update_now_btn()
 
     def update_views(self):
         for v in self.findChildren(QListView):
@@ -1879,7 +1880,7 @@ class BrowsePage(QWidget):
 
     def refresh(self):
         """Remonta o Início (fileiras e destaque) com o catálogo e o que você assistiu."""
-        self.now_btn.setVisible(self.win.current is not None)
+        self.update_now_btn()
         if self.catalog is None:
             self.hero.set_slides([])
             return
@@ -1904,9 +1905,18 @@ class BrowsePage(QWidget):
             self.hero.set_slides(self._hero_slides(rows))
         self.banner.refresh()
 
+    def update_now_btn(self):
+        """Botão da barra lateral que volta ao player: aparece com algo tocando no PC ou passando na TV."""
+        on_tv = self.win.tvcast.active
+        label = "Passando na TV" if on_tv else "Assistindo agora"
+        self.now_btn.setVisible(on_tv or self.win.current is not None)
+        self.now_btn.setText("" if getattr(self, "_compact_side", False) else "   " + label)
+        self.now_btn.setToolTip("Voltar aos controles do que está passando na TV" if on_tv
+                                else "Voltar ao que está tocando")
+
     def refresh_light(self):
         """Só o que muda ao voltar do player (continuar assistindo, tocando agora)."""
-        self.now_btn.setVisible(self.win.current is not None)
+        self.update_now_btn()
         if self.catalog is not None and self.state == ("home",):
             self.refresh()
 
