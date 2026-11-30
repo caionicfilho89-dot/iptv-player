@@ -2640,8 +2640,7 @@ class MainWindow(QMainWindow):
             self.stop()  # o canal que estava tocando não é de uma categoria liberada
 
     # ================================================================ controle pelo celular
-    def open_remote(self, turn_on=False):
-        """turn_on: liga o controle ao abrir (atalho "Controle do PudimFlix" da área de trabalho)."""
+    def open_remote(self):
         from PyQt6.QtWidgets import QDialog, QVBoxLayout
         dlg = QDialog(self)
         dlg.setWindowTitle("Controle pelo celular")
@@ -2684,8 +2683,6 @@ class MainWindow(QMainWindow):
         for w in (on, qr, url, tip, regen):
             v.addWidget(w)
         refresh()
-        if turn_on and not self.remote.running:
-            on.setChecked(True)
         dlg.exec()
 
     def _remote_state(self):
