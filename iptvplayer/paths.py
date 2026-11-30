@@ -22,6 +22,26 @@ def _writable(d):
 # modo portátil (dados ao lado do programa); se a pasta for protegida, usa %LOCALAPPDATA%
 DATA_DIR = BASE if _writable(BASE) else Path(os.environ.get("LOCALAPPDATA", Path.home())) / "IPTV Player"
 CACHE = DATA_DIR / ".cache"
+
+
+def _in_onedrive(d):
+    roots = [os.environ.get(k) for k in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial")]
+    d = str(d.resolve()).lower()
+    return any(r and d.startswith(str(Path(r).resolve()).lower()) for r in roots)
+
+
+# cache numa pasta sincronizada (OneDrive) faz o OneDrive reenviar arquivos grandes o tempo todo
+# (CPU alta, cooler barulhento): fica em %LOCALAPPDATA%, e o cache antigo é levado para lá uma vez
+if _in_onedrive(DATA_DIR):
+    _local = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "IPTV Player" / ".cache"
+    if CACHE.is_dir() and not _local.exists():
+        import shutil
+        _local.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            shutil.move(str(CACHE), str(_local))
+        except OSError:
+            pass
+    CACHE = _local
 LOGO_CACHE = CACHE / "logos"
 LIST_CACHE = CACHE / "lists"
 EPG_CACHE = CACHE / "epg"
