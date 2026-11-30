@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
+from .epg import guide_country
 from .log import log
 
 # esporte: (nome, emoji, palavras no campeonato/título/descrição)
@@ -24,11 +25,11 @@ SPORTS = [
                                     "fiba")),
     ("volei", "Vôlei", "🏐", ("volei", "voleibol", "superliga feminina", "superliga masculina", "vnl")),
     ("futsal", "Futsal", "⚽", ("futsal",)),
-    ("beisebol", "Beisebol", "⚾", ("mlb", "beisebol", "baseball", "world series")),
-    ("hoquei", "Hóquei", "🏒", ("nhl", "hoquei", "hockey")),
+    ("beisebol", "Beisebol", "⚾", ("mlb", "beisebol", "beisbol", "baseball", "world series")),
+    ("hoquei", "Hóquei", "🏒", ("nhl", "hoquei", "hockey", "wse")),
     ("tenis", "Tênis", "🎾", ("tenis", "atp", "wta", "roland garros", "wimbledon", "us open", "australian open")),
-    ("luta", "Lutas", "🥊", ("ufc", "boxe", "mma", "luta", "pfl", "bellator", "wwe", "jiu-jitsu")),
-    ("handebol", "Handebol", "🤾", ("handebol", "handball")),
+    ("luta", "Lutas", "🥊", ("ufc", "boxe", "mma", "luta", "pfl", "bellator", "wwe", "jiu-jitsu", "knockout")),
+    ("handebol", "Handebol", "🤾", ("handebol", "andebol", "handball")),
     ("rugby", "Rúgbi", "🏉", ("rugby", "rugbi")),
     ("futebol", "Futebol", "⚽", ("futebol", "brasileirao", "serie a", "serie b", "libertadores", "sul-americana",
                                   "copa do brasil", "premier league", "la liga", "laliga", "champions", "bundesliga",
@@ -49,6 +50,7 @@ LIVE_RE = re.compile(r"\s*[-–(]?\s*\b(ao vivo|live|en vivo)\b\s*\)?\s*$", re.I
 LIVE_PREFIX_RE = re.compile(r"^\s*\(?\s*(ao vivo|live|en vivo)\s*\)?\s*[-–:]\s*", re.I)
 VS_RE = re.compile(r"^(?:(?P<comp>[^:]{2,70}?):\s*)?(?P<a>[^:]{2,50}?)\s+(?:x|X|vs\.?|VS\.?|versus)\s+(?P<b>[^:]{2,50}?)$")
 NOT_TEAM_RE = re.compile(r"^(x|ii|iii|xx|xxi|\d+)$", re.I)
+MARK_RE = re.compile(r"(\b(ao vivo|en vivo)\b|\((direto|live)\))", re.I)
 PAREN_RE = re.compile(r"\s*\(([^()]{1,30})\)\s*$")
 # guias dos canais grátis com propaganda (Plex, Pluto, Samsung…): só passam lutas e jogos antigos do arquivo,
 # mesmo quando o guia diz "ao vivo"
@@ -96,10 +98,14 @@ class Game:
         return SPORT_INFO[self.sport][0]
 
 
-def _sport_of(text, channel):
+# palavras que na descrição são só jeito de falar ("na luta pelo título"), não o esporte
+DESC_SKIP = {"luta"}
+
+
+def _sport_of(text, channel, desc=False):
     t = fold(text)
     for key, _name, _emoji, words in SPORTS:
-        if any(re.search(r"\b" + re.escape(w) + r"\b", t) for w in words):
+        if any(re.search(r"\b" + re.escape(w) + r"\b", t) for w in words if not (desc and w in DESC_SKIP)):
             return key
     c = fold(channel)
     if any(w in c for w in ("combate", "ufc", "ringside", "boxing", "boxe", "fight")):
@@ -152,11 +158,11 @@ def parse_title(title, desc="", channel=""):
     sport_channel = not open_tv and any(w in ch for w in SPORT_CHANNELS)
     in_title = _sport_of(f"{comp} {t}", "")
     if sport_channel:            # "Liverpool x Brighton" num canal de esportes: futebol, se nada disser outra coisa
-        sport = in_title or _sport_of("", channel) or _sport_of(desc, channel) or "futebol"
+        sport = in_title or _sport_of("", channel) or _sport_of(desc, channel, True) or "futebol"
     elif in_title:               # "NBA: Spurs x Mavericks" em qualquer canal
         sport = in_title
-    elif open_tv and _sport_of(desc, ""):   # TV aberta: a descrição precisa falar do esporte
-        sport = _sport_of(desc, "")
+    elif open_tv and _sport_of(desc, "", True):   # TV aberta: a descrição precisa falar do esporte
+        sport = _sport_of(desc, "", True)
     else:
         return None              # "Spy X Family" num canal de desenhos não é jogo
     return Game(0, 0, title, home, away, comp, sport, live and not replay, replay)
@@ -168,6 +174,9 @@ def find_games(guide, start, end, channel_names=None):
     games = {}
     for cid, progs in guide.progs.items():
         cname = (channel_names or {}).get(cid) or cid
+        # guia que marca o que é ao vivo ("(Direto)", "Ao Vivo" — os de Portugal sempre marcam): jogo sem a
+        # marca é reprise. Sem isso, o jogo de sábado reprisado de madrugada aparecia como jogo de hoje.
+        marks_live = guide_country(cid) == "pt" or any(MARK_RE.search(t or "") for _s, _e, t, _d in progs)
         for s, e, title, desc in progs:
             if e <= start or s >= end or " x " not in f" {title.lower()} " and " vs" not in title.lower():
                 continue
@@ -176,6 +185,8 @@ def find_games(guide, start, end, channel_names=None):
                 continue
             if FAST_GUIDE_RE.search(cid):
                 g.live, g.replay = False, True
+            elif marks_live and not g.live:
+                g.replay = True
             g.start, g.stop = s, e
             prev = games.get(g.key)
             if prev is None:
@@ -186,6 +197,8 @@ def find_games(guide, start, end, channel_names=None):
                     prev.channels.append(cid)
                 if g.live and not prev.live:   # ao vivo num canal, reprise em outro: vale o ao vivo
                     prev.live, prev.replay = True, False
+                elif prev.replay and not g.replay:   # reprise num canal, sem marca em outro: pode ser ao vivo
+                    prev.replay = False
                 if not prev.competition and g.competition:
                     prev.competition = g.competition
     out = sorted(games.values(), key=lambda g: (g.start, g.teams))
