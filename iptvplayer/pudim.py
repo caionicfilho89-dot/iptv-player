@@ -183,7 +183,7 @@ class PudimWindow(MainWindow):
     def resume_start(self, item):
         saved = self._bookmarks.get(_bookmark_key(item), {})
         if saved.get("finished"):
-            return 0.0
+            return float(self.intro_skip(item.url))
         return max(0.0, float(saved.get("position") or 0)) or self._resume_pos(item.url)
 
     # --- tocar

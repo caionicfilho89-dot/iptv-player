@@ -1152,6 +1152,15 @@ class SeriesView(QWidget):
         m.addSeparator()
         m.addAction(icon("refresh", "text", 16), "Desmarcar a série inteira",
                     lambda: win.mark_watched_many([e for e in everything if win.is_watched(e)], False))
+        if hasattr(win, "intro_skip"):
+            m.addSeparator()
+            now = win.intro_skip(ch.url)
+            sub = m.addMenu("Pular a abertura (série inteira)")
+            for secs, text in ((0, "Não pular"), (30, "30 segundos"), (35, "35 segundos"), (45, "45 segundos"), (60, "1 minuto"),
+                               (90, "1 min e 30"), (120, "2 minutos")):
+                a = sub.addAction(text, lambda s=secs: win.set_intro_skip(ch.url, s))
+                a.setCheckable(True)
+                a.setChecked(secs == now)
         m.exec(self.episodes.viewport().mapToGlobal(pos))
 
     def _play_unseen(self):

@@ -108,7 +108,9 @@ def hm(ts):
     return time.strftime("%H:%M", time.localtime(ts))
 
 
-RESUME_MAX = 400             # filmes/episódios começados guardados (os já assistidos nunca são esquecidos)
+RESUME_MAX = 400
+# séries que já começam depois da abertura (segundos); muda pelo menu do episódio (botão direito)
+SKIP_INTRO_DEFAULTS = {"uma familia da pesada": 35, "familia da pesada": 35, "family guy": 35}             # filmes/episódios começados guardados (os já assistidos nunca são esquecidos)
 
 
 def trim_resume(resume):
@@ -1789,7 +1791,7 @@ class MainWindow(QMainWindow):
 
     def _resume_pos(self, key):
         pos = self.cfg["resume"].get(key)
-        return float(pos[0]) if pos and pos[0] > 0 else 0.0
+        return float(pos[0]) if pos and pos[0] > 0 else float(self.intro_skip(key))
 
     def _save_resume(self, final=False):
         """Guarda onde parou no filme/episódio (some quando assiste até o fim)."""
@@ -4119,6 +4121,37 @@ class MainWindow(QMainWindow):
         if at is None:
             return None
         return next((c for c in eps[at + 1:] if not self.is_watched(c)), None)
+
+    def series_key(self, url):
+        """Chave da série de um episódio (nome sem acento/maiúscula), ou "" se não for episódio de série."""
+        if self.catalog is None:
+            return ""
+        i = self.catalog.by_url.get(url)
+        if i is None:
+            return ""
+        path = self.catalog.path_of(self.catalog.channels[i])
+        if len(path) < 3 or not cat.is_title_level(path[:2]):
+            return ""
+        return cat.catalog_fold(path[2])
+
+    def intro_skip(self, url):
+        """Segundos da abertura a pular quando o episódio começa do zero (0 = não pula)."""
+        key = self.series_key(url)
+        if not key:
+            return 0
+        own = self.cfg.get("skip_intro") or {}
+        return int(own[key]) if key in own else SKIP_INTRO_DEFAULTS.get(key, 0)
+
+    def set_intro_skip(self, url, seconds):
+        key = self.series_key(url)
+        if not key:
+            return
+        own = dict(self.cfg.get("skip_intro") or {})
+        own[key] = int(seconds)
+        self.cfg["skip_intro"] = own
+        self.cfg.save()
+        self._info(f"⏭ Os episódios dessa série vão começar em {seconds // 60}:{seconds % 60:02d}, depois da abertura."
+                   if seconds else "Os episódios dessa série vão começar do início, com a abertura.", 7)
 
     def _tv_finished(self, item, dur):
         log.info("TV: %s terminou", item.name)
