@@ -698,7 +698,11 @@ class ChipBar(QWidget):
         self.lay.addStretch(1)
         self.bar.setValue(0)
         if current is not None:   # o filtro escolhido aparece mesmo se estiver lá no fim da fileira
-            QTimer.singleShot(80, lambda b=current: self.area.ensureWidgetVisible(b, 120, 0))
+            def show_current(b=current):
+                from PyQt6 import sip
+                if not sip.isdeleted(b):   # a fileira pode ter sido refeita nesse meio-tempo
+                    self.area.ensureWidgetVisible(b, 120, 0)
+            QTimer.singleShot(80, show_current)
         QTimer.singleShot(0, self._arrows)
 
     def _step(self, direction):
