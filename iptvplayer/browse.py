@@ -247,6 +247,9 @@ class CardDelegate(QStyledItemDelegate):
             x = r.left() + 7
             for b in cat.badges(ch):
                 x += self._badge(p, x, r.top() + 7, b, option.font) + 4
+            if video and win.is_watched(ch):   # já visto: apagadinho, para os que faltam saltarem aos olhos
+                p.fillRect(r, QColor(0, 0, 0, 120))
+                x += self._badge(p, x, r.top() + 7, "✓ VISTO", option.font, T["ok"]) + 4
             frac = page.progress_of(ch)
             if frac:
                 bar = QRect(r.left(), r.bottom() - 4, w, 5)
@@ -869,7 +872,10 @@ class SeriesView(QWidget):
                                text="  Baixar", icon_size=18)
         self.trailer_btn = make_btn("film", "Ver o trailer", self._play_trailer, kind="ghost",
                                     text="  Trailer", icon_size=18)
+        self.unseen_btn = make_btn("shuffle", "Sorteia um episódio que você ainda não assistiu", self._play_unseen,
+                                   kind="ghost", text="  Um que não vi", icon_size=18)
         btns.addWidget(self.play_btn)
+        btns.addWidget(self.unseen_btn)
         btns.addWidget(self.restart_btn)
         btns.addWidget(self.trailer_btn)
         btns.addWidget(self.fav_btn)
@@ -881,11 +887,26 @@ class SeriesView(QWidget):
         lay.addLayout(top)
         self.seasons = ChipBar()
         self.seasons.chosen.connect(lambda path: self._show_season(path))
-        lay.addWidget(self.seasons)
+        season_row = QHBoxLayout()
+        season_row.setSpacing(10)
+        season_row.addWidget(self.seasons, 1)
+        self.only_unseen = make_btn("check", "Mostrar só os episódios que você ainda não assistiu",
+                                    lambda: self._show_season(self.season) if self.season else None,
+                                    kind="ghost", text="  Só os que não vi", checkable=True, icon_size=16)
+        season_row.addWidget(self.only_unseen)
+        lay.addLayout(season_row)
+        self.watch_note = QLabel("Clique com o botão direito num episódio para marcar como visto — "
+                                 "ou marcar todos até ele de uma vez.", objectName="muted")
+        lay.addWidget(self.watch_note)
+        self.empty_note = QLabel("Você já viu todos os episódios desta temporada. 🍮", objectName="muted")
+        self.empty_note.hide()
+        lay.addWidget(self.empty_note)
         self.episodes, self.ep_model = _card_view(page, True, wrap=True)
         self.episodes.itemDelegate().episodes = True
         self.episodes.clicked.disconnect()
         self.episodes.clicked.connect(lambda idx: self._play_episode(idx.data(Qt.ItemDataRole.UserRole)))
+        self.episodes.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.episodes.customContextMenuRequested.connect(self._episode_menu)
         lay.addWidget(self.episodes, 1)
         self.more_row = CardRow(page, "Mais como este")   # filmes e séries com a história parecida (semantic.py)
         self.more_row.hide()
@@ -902,14 +923,20 @@ class SeriesView(QWidget):
         self.restart_btn.hide()
         self.episodes.show()
         self.more_row.hide()
+        self.only_unseen.show()
+        self.watch_note.show()
         first = page.catalog.first(node)
         provider = node.path[1] if node.path[0] == cat.SERIES else "Programa de TV"
         seasons = page.catalog.ordered_children(node, "name")
         self.kicker.setText(provider.upper())
         self.title.setText(display_title(node.label))
         n_seasons = sum(1 for s in seasons if s.label.startswith("Temporada"))
+        all_eps = page.catalog.items(node.path)
+        seen = sum(1 for ch in all_eps if page.win.is_watched(ch))
         parts = [f"{n_seasons} temporada{'s' if n_seasons != 1 else ''}" if n_seasons else "",
-                 f"{node.count} episódio{'s' if node.count != 1 else ''}"] + cat.badges(first)
+                 f"{node.count} episódio{'s' if node.count != 1 else ''}",
+                 f"✓ {seen} de {len(all_eps)} vistos" if seen else "nenhum marcado como visto"] + cat.badges(first)
+        self.unseen_btn.setVisible(seen < len(all_eps) and len(all_eps) > 1)
         info = page.meta.series_info(node.label) or {}
         if info.get("rating"):
             parts.insert(0, f"★ {info['rating']:.1f}")
@@ -923,7 +950,7 @@ class SeriesView(QWidget):
         self.play_btn.setText("  Continuar " + self._short(nxt) if nxt and page.progress_of(nxt) else
                               "  Assistir " + self._short(nxt) if nxt else "  Assistir")
         self._fav_state()
-        chips = [(s.label.replace("Temporada 0", "Temporada "), s.path) for s in seasons]
+        chips = [(self._season_label(s), s.path) for s in seasons]
         start = page.catalog.path_of(nxt)[:len(node.path) + 1] if nxt else seasons[0].path
         if len(chips) > 1:
             self.seasons.set_chips(chips, start)
@@ -939,6 +966,8 @@ class SeriesView(QWidget):
         self.movie, self.movie_ctx, self.node = ch, ctx, None
         self.seasons.hide()
         self.episodes.hide()
+        for w in (self.only_unseen, self.watch_note, self.empty_note, self.unseen_btn):
+            w.hide()
         self.dl_state()
         path = page.catalog.path_of(ch)
         self.kicker.setText((path[1] if len(path) > 1 else "Filme").upper())
@@ -1062,13 +1091,75 @@ class SeriesView(QWidget):
         p.end()
         self.poster.setPixmap(out)
 
-    def _show_season(self, path):
+    def _season_label(self, s):
+        """"Temporada 3 ✓" (toda vista) ou "Temporada 3 · 5/22" (parte vista)."""
+        label = s.label.replace("Temporada 0", "Temporada ")
+        eps = self.page.catalog.items(s.path)
+        seen = sum(1 for ch in eps if self.page.win.is_watched(ch))
+        if eps and seen == len(eps):
+            return label + "  ✓"
+        return f"{label}  ·  {seen}/{len(eps)}" if seen else label
+
+    def _show_season(self, path, keep_scroll=False):
         self.season = tuple(path)
         eps = sorted(self.page.catalog.items(path), key=cat.episode_order)
+        if self.only_unseen.isChecked():
+            eps = [ch for ch in eps if not self.page.win.is_watched(ch)]
+        self.empty_note.setVisible(self.only_unseen.isChecked() and not eps)
+        scroll = self.episodes.verticalScrollBar().value()
         self.ep_model.set_items(eps)
         self.episodes.setProperty("ctx", self.season)
         self.dl_state()
-        self.episodes.verticalScrollBar().setValue(0)
+        self.episodes.verticalScrollBar().setValue(scroll if keep_scroll else 0)
+
+    def refresh_watched(self):
+        """Depois de marcar/desmarcar: atualiza contagens, selos e o Continuar, sem sair da temporada."""
+        if self.node is None:
+            return
+        season, opened = self.season, self._opened_at
+        self.show_node(self.node)
+        self._opened_at = opened
+        if season:
+            self.seasons.set_chips([(self._season_label(s), s.path)
+                                    for s in self.page.catalog.ordered_children(self.node, "name")], season)
+            self._show_season(season, keep_scroll=True)
+
+    def _episode_menu(self, pos):
+        idx = self.episodes.indexAt(pos)
+        if not idx.isValid() or self.node is None:
+            return
+        from PyQt6.QtWidgets import QMenu
+        ch = idx.data(Qt.ItemDataRole.UserRole)
+        win = self.page.win
+        everything = sorted(self.page.catalog.items(self.node.path), key=cat.episode_order)
+        season = sorted(self.page.catalog.items(self.season), key=cat.episode_order) if self.season else []
+        upto = everything[:everything.index(ch) + 1] if ch in everything else [ch]
+        m = QMenu(self)
+        m.addAction(icon("play", "text", 16), "Assistir", lambda: self._play_episode(ch))
+        if win.is_watched(ch):
+            m.addAction(icon("refresh", "text", 16), "Marcar como não visto", lambda: win.mark_watched_many([ch], False))
+        else:
+            m.addAction(icon("check", "text", 16), "Marcar como visto", lambda: win.mark_watched_many([ch], True))
+        m.addSeparator()
+        short = self._short(ch) or "este"
+        m.addAction(icon("check", "text", 16), f"Já vi todos até {short} (desde o 1º episódio)",
+                    lambda: win.mark_watched_many([e for e in upto if not win.is_watched(e)] or upto, True))
+        if season:
+            m.addAction(icon("check", "text", 16), "Marcar a temporada inteira como vista",
+                        lambda: win.mark_watched_many([e for e in season if not win.is_watched(e)] or season, True))
+            m.addAction(icon("refresh", "text", 16), "Desmarcar a temporada inteira",
+                        lambda: win.mark_watched_many([e for e in season if win.is_watched(e)], False))
+        m.addSeparator()
+        m.addAction(icon("refresh", "text", 16), "Desmarcar a série inteira",
+                    lambda: win.mark_watched_many([e for e in everything if win.is_watched(e)], False))
+        m.exec(self.episodes.viewport().mapToGlobal(pos))
+
+    def _play_unseen(self):
+        if self._just_opened() or self.node is None:
+            return
+        eps = [ch for ch in self.page.catalog.items(self.node.path) if not self.page.win.is_watched(ch)]
+        if eps:
+            self._play_episode(random.choice(eps))
 
     def _play_main(self):
         if self._just_opened():
@@ -1694,7 +1785,16 @@ class BrowsePage(QWidget):
 
     def episode_text(self, ch):
         m = cat.EPISODE_RE.search(ch.name)
-        return cat.episode_label(ch), self._left(ch) or (f"Temporada {int(m.group(1))}" if m else "")
+        seen = "✓ Visto" if self.win.is_watched(ch) and not self.win.resume_of(ch) else ""
+        return cat.episode_label(ch), self._left(ch) or seen or (f"Temporada {int(m.group(1))}" if m else "")
+
+    def watched_changed(self):
+        """Marcou/desmarcou como visto: redesenha os cartões, a página da série e o Início."""
+        if self.stack.currentWidget() is self.series:
+            self.series.refresh_watched()
+        self.update_views()
+        if self.state == ("home",):
+            self.refresh()
 
     def _dl_note(self, ch):
         st, pct = self.win.offline.state(ch.url)
@@ -1741,19 +1841,27 @@ class BrowsePage(QWidget):
         return path[:2] if len(path) >= 2 else None
 
     def next_episode(self, node):
-        """Episódio para continuar: o que está no meio, ou o seguinte ao último assistido, ou o primeiro."""
+        """Episódio para continuar: o que está no meio, ou o primeiro ainda não visto depois do último
+        assistido (pulando os já marcados como vistos), ou o primeiro não visto da série."""
         eps = sorted(self.catalog.items(node.path), key=cat.episode_order)
+        if not eps:
+            return None
         resume = self.win.cfg["resume"]
-        best, best_t = None, 0
+        last, last_t, middle = None, 0, False
         for i, ch in enumerate(eps):
             pos = resume.get(ch.url)
             mine = self.win.resume_of(ch)   # marcador gravado a cada 5 s (mais recente que a configuração)
             if mine and (not pos or mine[2] > pos[2]):
                 pos = mine
-            if pos and pos[2] > best_t:
-                best_t = pos[2]
-                best = ch if pos[0] > 0 else (eps[i + 1] if i + 1 < len(eps) else ch)
-        return best or (eps[0] if eps else None)
+            if pos and pos[2] > last_t:
+                last, last_t, middle = i, pos[2], pos[0] > 0
+        if last is not None and middle:
+            return eps[last]
+        start = last + 1 if last is not None else 0
+        for ch in eps[start:] + eps[:start]:
+            if not self.win.is_watched(ch):
+                return ch
+        return eps[start] if start < len(eps) else eps[0]   # viu tudo: recomeça
 
     # --- Início
     def _home_rows(self):

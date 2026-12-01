@@ -108,6 +108,16 @@ def hm(ts):
     return time.strftime("%H:%M", time.localtime(ts))
 
 
+RESUME_MAX = 400             # filmes/episódios começados guardados (os já assistidos nunca são esquecidos)
+
+
+def trim_resume(resume):
+    """Esquece os começados mais antigos; os marcados como assistidos (-1) ficam para sempre."""
+    started = [k for k, v in resume.items() if not v or v[0] != -1]
+    for k in sorted(started, key=lambda k: resume[k][2] if resume[k] else 0)[:max(0, len(started) - RESUME_MAX)]:
+        resume.pop(k)
+
+
 def version_tuple(s):
     return tuple(int(x) for x in re.findall(r"\d+", s or "")[:3]) or (0,)
 
@@ -1794,9 +1804,7 @@ class MainWindow(QMainWindow):
             resume[self.current.url] = [pos, length, time.time()]
         else:
             return
-        if len(resume) > 400:  # esquece os mais antigos
-            for k in sorted(resume, key=lambda k: resume[k][2])[:len(resume) - 400]:
-                resume.pop(k)
+        trim_resume(resume)
         self.vod["saved_at"] = time.monotonic()
 
     def _vod_tick(self):
@@ -3191,20 +3199,43 @@ class MainWindow(QMainWindow):
         self.view.viewport().update()
         self.cfg.save()
 
+    def is_watched(self, ch):
+        """Filme/episódio já assistido até o fim (ou marcado à mão como visto)."""
+        pos = self.cfg["resume"].get(ch.url)
+        return bool(pos) and pos[0] == -1
+
     def _mark_watched(self, ch, watched=True):
         """"Já assisti": marca (ou desmarca) um filme/episódio como visto, sem precisar abrir.
         Visto = some das recomendações e da fileira Continuar assistindo."""
-        if watched:
-            length = (self.cfg["resume"].get(ch.url) or [0, 0, 0])[1] or 0
-            self.cfg["resume"][ch.url] = [-1, length, time.time()]
-            self._info(f"Marquei “{display_title(ch.name)}” como já assistido. 🍮", 5)
+        self.mark_watched_many([ch], watched)
+
+    def mark_watched_many(self, items, watched=True):
+        """Marca/desmarca vários de uma vez (temporada inteira, "todos até aqui"). Os horários sobem na ordem
+        da lista, para o "Continuar" saber qual foi o último visto."""
+        items = [ch for ch in items if ch is not None]
+        if not items:
+            return
+        resume, now = self.cfg["resume"], time.time()
+        for i, ch in enumerate(items):
+            if watched:
+                length = (resume.get(ch.url) or [0, 0, 0])[1] or 0
+                resume[ch.url] = [-1, length, now + i * 0.001]
+            else:
+                resume.pop(ch.url, None)
+        unmark = getattr(self, "_forget_bookmarks", None)
+        if not watched and unmark:
+            unmark(items)
+        name = display_title(items[0].name)
+        if len(items) == 1:
+            self._info(f"Marquei “{name}” como já assistido. 🍮" if watched else
+                       f"Desmarquei “{name}” — voltou a aparecer nas indicações.", 5)
         else:
-            self.cfg["resume"].pop(ch.url, None)
-            self._info(f"Desmarquei “{display_title(ch.name)}” — voltou a aparecer nas indicações.", 4)
+            self._info(f"Marquei {len(items)} episódios como já assistidos. 🍮" if watched else
+                       f"Desmarquei {len(items)} episódios.", 5)
         self.cfg.save()
         self.view.viewport().update()
         if getattr(self, "home", None) is not None:
-            self.home.refresh()
+            self.home.watched_changed()
 
     def _add_recent(self, ch):
         rec = [r for r in self.cfg["recents"] if r["url"] != ch.url]
@@ -4061,7 +4092,13 @@ class MainWindow(QMainWindow):
             if time.monotonic() - self._tv_saved_at > 15 and pos > 60:
                 self._tv_saved_at = time.monotonic()
                 done = pos > dur - 120 and pos / dur > 0.9
-                self.cfg["resume"][item.url] = [-1 if done else pos, dur, time.time()]
+                was = self.cfg["resume"].get(item.url)
+                if done or (was and was[0] == -1):   # já visto continua visto, mesmo revendo um pedaço
+                    if not (was and was[0] == -1):
+                        self.cfg["resume"][item.url] = [-1, dur, time.time()]
+                        self.cfg.save()
+                else:
+                    self.cfg["resume"][item.url] = [pos, dur, time.time()]
         elif state == "STOPPED" and last_dur and last_pos >= last_dur - 90:
             self._tv_played = (0.0, 0.0)
             self._tv_finished(item, last_dur)
