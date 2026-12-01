@@ -82,6 +82,48 @@ TOPIC_ALIASES = {"droga": "drogas", "trafico": "drogas", "traficante": "drogas",
                  "romance": "amor", "pandemia": "apocalipse", "fim do mundo": "apocalipse"}
 
 
+# ordem dos filmes/séries: nota + "quente" (cenas de sexo, sensualidade), pela sinopse e pelo gênero
+HOT_STRONG = ["sexo", "sexual", "sexy", "erotic", "erotismo", "sensual", "luxuria", "nudez", "nua ", "nuas ",
+              "striptease", "stripper", "prostitut", "garota de programa", "garotas de programa", "acompanhante de luxo",
+              "bordel", "cabare", "orgia", "fetiche", "menage", "swing", "amante", "adulter", "infidel",
+              "extraconjugal", "caso amoroso", "seduz", "seduc", "sedutor", "femme fatale", "torrid", "tesao", "voyeur",
+              "gigolo", "dancarina", "triangulo amoroso", "affair", "noite de paixao", "obsessao sexual", "playboy"]
+HOT_WEAK = ["paixao", "apaixon", "desejo", "romance", "provocante", "ardente", "proibid", "intimidade", "traicao",
+            "atracao", "atraente", "beleza", "bonita", "linda", "musa", "modelo"]
+_HOT_STRONG_RE = re.compile(r"\b(" + "|".join(re.escape(w) for w in HOT_STRONG) + ")")
+_HOT_WEAK_RE = re.compile(r"\b(" + "|".join(re.escape(w) for w in HOT_WEAK) + ")")
+HOT_MAX = 4
+# história com menores de idade nunca conta como "quente"
+_MINOR_RE = re.compile(r"\b(adolescen|menor de idade|colegia|ninfeta|lolita|menina|crianca|garot[oa]s? de 1[0-7] anos"
+                       r"|1[0-7] anos|(treze|catorze|quatorze|quinze|dezesseis|dezessete) anos|teen|puberdade|ensino medio|escola|orientadora|virgindade)")
+
+
+def hot_level(info):
+    """0 a 4: quanto a sinopse e o gênero indicam cenas quentes."""
+    if not info:
+        return 0
+    genre = catalog_fold(info.get("genre") or "")
+    text = catalog_fold(info.get("plot") or "") + " "
+    if _MINOR_RE.search(text):
+        return 0
+    pts = 2 * len(set(_HOT_STRONG_RE.findall(text))) + len(set(_HOT_WEAK_RE.findall(text)))
+    if "erotic" in genre or "adult" in genre:
+        pts += 4
+    elif "romance" in genre:
+        pts += 1
+    return min(pts, HOT_MAX)
+
+
+def hot_score(info):
+    """Para ordenar: nota + até 6 pontos pelas cenas quentes. Sem informações fica no fim.
+    Nota 10 quase sempre é filme pouco conhecido com meia dúzia de votos: conta no máximo 9.
+    Filme ruim (nota abaixo de 6) ganha pouco com as cenas quentes, para não passar na frente dos bons."""
+    if not info:
+        return -1.0
+    rating = min(float(info.get("rating") or 0), 9.0)
+    return rating + hot_level(info) * (1.5 if rating >= 6 else 0.5)
+
+
 def topic_terms(query):
     """(nome do tema, palavras procuradas nas sinopses) para uma busca, ou (None, []) se curta demais."""
     q = catalog_fold(query).strip()

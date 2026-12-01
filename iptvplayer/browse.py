@@ -16,7 +16,7 @@ from PyQt6.QtWidgets import (
 from . import catalog as cat
 from .arrivals import DAYS as ARRIVED_DAYS
 from .catalog import CatalogNode, catalog_fold, display_title, media_is_video
-from .metadata import split_cast, stream_id
+from .metadata import hot_score, split_cast, stream_id
 from .net import LogoLoader
 from .theme import T, icon, icon_pixmap
 from .widgets import make_btn, set_btn_icon
@@ -772,7 +772,7 @@ class SectionView(QWidget):
         else:
             items = [catalog.channels[i] for i in node.indices]
             noun = "canais" if path[0] in (cat.LIVE, cat.RADIOS) else "títulos"
-        items = page.allowed(items)
+        items = page.by_score(page.allowed(items), path)
         wide = path[0] in (cat.LIVE, cat.RADIOS) or (path[0] == cat.ADULT and path[1:2] == ("Canais ao vivo",))
         grid, model = (self.grid_wide, self.model_wide) if wide else (self.grid, self.model)
         other = self.grid if wide else self.grid_wide
@@ -1752,6 +1752,20 @@ class BrowsePage(QWidget):
         if first:
             self.home_scroll.verticalScrollBar().setValue(0)
 
+    def by_score(self, items, path):
+        """Filmes, séries e programas: nota mais alta e cenas quentes primeiro (canais e Adultos ficam como estão;
+        no modo infantil, também)."""
+        if (not path or path[0] not in (cat.MOVIES, cat.SERIES, cat.VIDEOS) or self.win.cfg["kids"]
+                or self.win.cfg.get("sort_hot") is False):
+            return items
+        meta = self.meta
+
+        def score(e):
+            if isinstance(e, CatalogNode):
+                return hot_score(meta.series_info(e.label))
+            return hot_score(meta.movie_info(e, fetch=False))
+        return sorted(items, key=lambda e: -score(e))   # estável: empate segue a ordem da lista
+
     def allowed(self, items):
         """No modo infantil só passa o que é infantil/família."""
         if not self.win.cfg["kids"]:
@@ -1921,10 +1935,12 @@ class BrowsePage(QWidget):
         for k in range(max(len(providers), len(genres))):
             if k < len(providers):
                 p = providers[k]
-                rows.append((f"Séries · {p.label}", catalog.ordered_children(p, "list")[:ROW_MAX], p.path, False))
+                best = self.by_score(catalog.ordered_children(p, "list"), p.path)
+                rows.append((f"Séries · {p.label}", best[:ROW_MAX], p.path, False))
             if k < len(genres):
                 g = genres[k]
-                rows.append((f"Filmes · {g.label}", [catalog.channels[i] for i in g.indices[:ROW_MAX]], g.path, False))
+                best = self.by_score([catalog.channels[i] for i in g.indices], g.path)
+                rows.append((f"Filmes · {g.label}", best[:ROW_MAX], g.path, False))
         if not movies and not series:   # só canais ao vivo (listas abertas): fileiras por tema
             rows += self._live_rows(br)
         shows = catalog.node(cat.TV_SHOWS)
