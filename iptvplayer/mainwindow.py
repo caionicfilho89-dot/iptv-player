@@ -331,7 +331,8 @@ class MainWindow(QMainWindow):
                                  ("phone", "Controle pelo celular", self.open_remote),
                                  ("plus", "Adicionar lista", self.add_list),
                                  ("refresh", "Atualizar canais", lambda: self.update_lists()),
-                                 ("settings", "Configurações", self.open_settings)):
+                                 ("settings", "Configurações", self.open_settings),
+                                 ("power", "Reiniciar o Pudim (F5)", self.restart_app)):
             b = make_btn(name, "", slot, kind="flat", text="  " + text, icon_color="muted", icon_size=17)
             self._side_btns.append((b, text))
             wrap = QHBoxLayout()
@@ -663,6 +664,7 @@ class MainWindow(QMainWindow):
                     self.toggle_kids)
         m.addSeparator()
         m.addAction(icon("settings", "text", 16), "Configurações", self.open_settings)
+        m.addAction(icon("power", "text", 16), "Reiniciar o Pudim (F5)", self.restart_app)
         m.exec(self.home_menu_btn.mapToGlobal(QPoint(0, self.home_menu_btn.height() + 4)))
 
     def _sources_menu(self):
@@ -997,6 +999,7 @@ class MainWindow(QMainWindow):
         sc("Ctrl+Shift+G", self.open_grid)
         sc("Ctrl+S", self.snapshot)
         sc("Ctrl+R", lambda: self.rec_btn.click())
+        sc("F5", self.restart_app)
         sc("Ctrl+P", self.enter_pip)
         sc("Ctrl+L", self._toggle_view_mode)
         sc("Ctrl+T", self.cc_btn.toggle)
@@ -4241,6 +4244,21 @@ class MainWindow(QMainWindow):
                                        "filme acabar" if self.cfg["sleep_after_tv"] else "") + "."
                                        if color == "ok" else ""))
         self._info(text, 8)
+
+    def restart_app(self):
+        """Fecha salvando tudo e abre de novo: carrega o código e as listas novas sem fechar na mão."""
+        if self.tvcast.active and QMessageBox.question(
+                self, "Reiniciar o Pudim", "Reiniciar para o vídeo que está passando na TV. Reiniciar mesmo assim?"
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        if self.recorder.active and QMessageBox.question(
+                self, "Reiniciar o Pudim", "Uma gravação está em andamento e vai parar. Reiniciar mesmo assim?"
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        self.restart_requested = True
+        log.info("Reiniciando a pedido do usuário")
+        self.close()
+        QApplication.instance().quit()
 
     def closeEvent(self, e):
         self.tvcast.stop()
