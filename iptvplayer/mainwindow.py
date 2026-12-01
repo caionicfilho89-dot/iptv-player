@@ -4103,15 +4103,53 @@ class MainWindow(QMainWindow):
             self._tv_played = (0.0, 0.0)
             self._tv_finished(item, last_dur)
 
+    def next_unwatched_after(self, ch):
+        """Próximo episódio da mesma série que você ainda não viu, depois deste (passa para a próxima
+        temporada). None se não for episódio de série ou se já viu todos os seguintes."""
+        if self.catalog is None:
+            return None
+        i = self.catalog.by_url.get(ch.url)
+        if i is None:
+            return None
+        path = self.catalog.path_of(self.catalog.channels[i])
+        if len(path) < 3 or not cat.is_title_level(path[:2]):
+            return None
+        eps = sorted(self.catalog.items(path[:3]), key=cat.episode_order)
+        at = next((k for k, c in enumerate(eps) if c.url == ch.url), None)
+        if at is None:
+            return None
+        return next((c for c in eps[at + 1:] if not self.is_watched(c)), None)
+
     def _tv_finished(self, item, dur):
         log.info("TV: %s terminou", item.name)
         self.cfg["resume"][item.url] = [-1, dur, time.time()]   # assistido
         self.cfg.save()
+        if getattr(self, "home", None) is not None:
+            self.home.watched_changed()
         if not self.cfg["sleep_after_tv"]:
+            nxt = self.next_unwatched_after(item) if getattr(item, "kind", "") == "episode" else None
+            if nxt is not None:
+                self._tv_next(item, nxt)
             return
         self._sleep_timer.start()
         self.blackout.start(f"“{item.name}” acabou. O PC vai dormir em {TV_SLEEP_SECONDS} segundos.\n"
                             "Aperte qualquer tecla ou clique para cancelar.", on_wake=self._tv_sleep_cancel)
+
+    def _tv_next(self, item, nxt):
+        """Episódio acabou na TV: em 5 s o próximo não visto começa lá, do ponto onde parou (se tiver)."""
+        m = cat.EPISODE_RE.search(nxt.name)
+        label = f"T{int(m.group(1))}:E{int(m.group(2))}" if m else display_title(nxt.name)
+        log.info("TV: próximo episódio não visto: %s", nxt.name)
+        self._info(f"📺 Próximo episódio que você não viu: {label} — começa na TV em 5 segundos.", 6)
+        self._show_marquee(f"Próximo: {label}", timeout=5000)
+
+        def go():
+            if self.tvcast.channel is not item:
+                return   # parou de mandar pra TV ou escolheu outra coisa nesse meio-tempo
+            vod = as_vod(nxt)
+            if not self.tvcast.start_vod(vod, vod.url, self.resume_start(vod)):
+                self._info("O próximo episódio não dá para mandar para a TV.", 6)
+        QTimer.singleShot(5000, go)
 
     def _tv_sleep_cancel(self):
         if self._sleep_timer.isActive():

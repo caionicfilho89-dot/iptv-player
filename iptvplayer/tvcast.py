@@ -672,6 +672,8 @@ class TvCast(QObject):
             self.dur = dur
         if time.monotonic() >= self._hold_until:
             self.pos = pos
+            if state == "NO_MEDIA_PRESENT":   # algumas TVs descarregam o vídeo quando ele acaba
+                state = "STOPPED"
             if state in ("PLAYING", "PAUSED_PLAYBACK", "STOPPED"):
                 self.state = state
         self.progress.emit(self.pos, self.dur, self.state)
