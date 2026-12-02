@@ -6,8 +6,8 @@ import random
 import re
 import time
 
-from PyQt6.QtCore import QAbstractListModel, QEvent, QModelIndex, QObject, QPointF, QRect, QRectF, QSize, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QFontMetrics, QLinearGradient, QPainter, QPainterPath, QPixmap
+from PyQt6.QtCore import QAbstractListModel, QEvent, QModelIndex, QObject, QPointF, QRect, QRectF, QSize, Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtGui import QColor, QDesktopServices, QFont, QFontMetrics, QLinearGradient, QPainter, QPainterPath, QPixmap
 from PyQt6.QtWidgets import (
     QApplication, QButtonGroup, QFrame, QHBoxLayout, QLabel, QLineEdit, QListView, QMessageBox, QPushButton, QScrollArea, QSizePolicy,
     QStackedWidget, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget,
@@ -17,6 +17,8 @@ from . import catalog as cat
 from .arrivals import DAYS as ARRIVED_DAYS
 from .catalog import CatalogNode, catalog_fold, display_title, media_is_video
 from .metadata import hot_score, split_cast, stream_id
+from .m3u import Channel
+from .outside import OutsideLookup, justwatch_url
 from .net import LogoLoader
 from .theme import T, icon, icon_pixmap
 from .widgets import make_btn, set_btn_icon
@@ -1292,6 +1294,36 @@ class SearchView(QScrollArea):
         lay.setSpacing(22)
         self.title = QLabel("", objectName="h1")
         lay.addWidget(self.title)
+        # veredito em destaque: tem ou não tem no Pudim
+        self.verdict = QLabel("")
+        self.verdict.setWordWrap(True)
+        lay.addWidget(self.verdict)
+        # não tem: onde assistir oficialmente e filmes liberados (domínio público) do Internet Archive
+        self.outside_box = QWidget()
+        ol = QVBoxLayout(self.outside_box)
+        ol.setContentsMargins(6, 0, 0, 0)
+        ol.setSpacing(8)
+        ol.addWidget(QLabel("Onde assistir", objectName="rowTitle"))
+        jw = QHBoxLayout()
+        self.jw_btn = make_btn("globe", "Abre o JustWatch no navegador: mostra em quais serviços o título está",
+                               self._open_justwatch, kind="", text="  Ver onde assistir (Netflix, Prime, Globoplay, grátis…)")
+        jw.addWidget(self.jw_btn)
+        jw.addStretch(1)
+        ol.addLayout(jw)
+        ol.addWidget(QLabel("Filmes liberados (domínio público) — tocam aqui e na TV", objectName="rowTitle"))
+        self.free_status = QLabel("", objectName="muted")
+        ol.addWidget(self.free_status)
+        self.free_list = QVBoxLayout()
+        self.free_list.setSpacing(6)
+        ol.addLayout(self.free_list)
+        lay.addWidget(self.outside_box)
+        self.outside_box.hide()
+        self.query = ""
+        self.lookup = OutsideLookup(self)
+        self.lookup.found.connect(self._free_found)
+        self.lookup.video.connect(self._free_video)
+        self._lookup_timer = QTimer(self, singleShot=True, interval=900,
+                                    timeout=lambda: self.lookup.search(self.query))
         # atores e atrizes cujo nome bate com a busca: clicar mostra tudo da lista com a pessoa
         self.people_box = QWidget()
         pl = QVBoxLayout(self.people_box)
@@ -1354,8 +1386,77 @@ class SearchView(QScrollArea):
         self.topic_row.see_all_path = None
         self.topic_row._topic = query
         total += len(topic)
-        self.empty.setVisible(total == 0)
+        self.empty.setVisible(False)
+        self._show_verdict(query, found)
         self.verticalScrollBar().setValue(0)
+
+    # --- tem ou não tem no Pudim
+    def _show_verdict(self, query, found):
+        allowed = self.page.allowed
+        movies = len(allowed(found.get("movies", [])))
+        titles = len(allowed(found.get("titles", [])))
+        videos = len(allowed(found.get("videos", [])))
+        self.query = query
+        base = "border-radius:12px; padding:14px 18px; font-size:19px; font-weight:600; color:white;"
+        if movies + titles + videos:
+            parts = [f"{n} {w}" for n, w in ((movies, "filme" if movies == 1 else "filmes"),
+                                             (titles, "série/programa" if titles == 1 else "séries/programas"),
+                                             (videos, "vídeo" if videos == 1 else "vídeos")) if n]
+            self.verdict.setText(f"✓  TEM NO PUDIM — {', '.join(parts)} com “{query}” no nome")
+            self.verdict.setStyleSheet(base + "background:#1e7a46;")
+            self.outside_box.hide()
+            self._lookup_timer.stop()
+            self.lookup.cancel()
+            return
+        self.verdict.setText(f"✕  NÃO TEM NO PUDIM — nenhum filme ou série com “{query}” no nome"
+                             + ("" if self.page.win.cfg["kids"] else "\nVeja abaixo onde assistir."))
+        self.verdict.setStyleSheet(base + "background:#a3332b;")
+        if self.page.win.cfg["kids"]:   # modo infantil: não sugere nada de fora
+            self.outside_box.hide()
+            return
+        self.outside_box.show()
+        self._clear_free()
+        self.free_status.setText("Procurando no Internet Archive…")
+        self._lookup_timer.start()
+
+    def _clear_free(self):
+        while self.free_list.count():
+            w = self.free_list.takeAt(0).widget()
+            if w is not None:
+                w.deleteLater()
+
+    def _open_justwatch(self):
+        if self.query:
+            QDesktopServices.openUrl(QUrl(justwatch_url(self.query)))
+
+    def _free_found(self, token, results):
+        if token != self.lookup.token or not self.outside_box.isVisible():
+            return
+        self._clear_free()
+        if not results:
+            self.free_status.setText("Nenhum filme liberado com esse nome. Use o botão acima para ver onde assistir.")
+            return
+        self.free_status.setText("Clique para assistir no Pudim (se estiver mandando para a TV, vai para a TV):")
+        for ident, title, year in results:
+            text = f"  ▶  {title}" + (f" ({year})" if year and year not in title else "") + "  ·  Internet Archive"
+            b = make_btn("play", "Filme em domínio público no Internet Archive", None, kind="", text=text)
+            b.clicked.connect(lambda _=False, i=ident, t=title, y=year: self._play_free(i, t, y))
+            self.free_list.addWidget(b)
+
+    def _play_free(self, ident, title, year):
+        self.free_status.setText(f"Abrindo “{title}”…")
+        self._free_names = getattr(self, "_free_names", {})
+        self._free_names[ident] = f"{title} ({year})" if year and year not in title else title
+        self.lookup.resolve(ident, title)
+
+    def _free_video(self, ident, title, url):
+        name = getattr(self, "_free_names", {}).get(ident, title)
+        if not url:
+            self.free_status.setText(f"Não achei o arquivo de vídeo de “{name}”. Tente outro da lista.")
+            return
+        self.free_status.setText(f"Tocando “{name}”.")
+        ch = Channel(name=name, url=url, group="Filmes | Internet Archive", kind="movie")
+        self.page.win.play_ondemand(ch, url, info="Filme em domínio público (Internet Archive)")
 
 
 class ActorView(QWidget):

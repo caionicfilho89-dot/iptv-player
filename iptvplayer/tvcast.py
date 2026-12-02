@@ -7,6 +7,7 @@ navegador nem de permissão na TV.
   dá para avançar/voltar e começar de onde estava;
 - canal da conta (.ts): repassa o fluxo direto;
 - canal em HLS (.m3u8): o PC junta os pedaços .ts num fluxo contínuo."""
+import os
 import re
 import secrets
 import shutil
@@ -110,7 +111,25 @@ def _clock(sec):
     return time.strftime("%H:%M:%S", time.gmtime(max(0, int(sec))))
 
 
+def is_local_file(url):
+    """Vídeo que está no próprio PC (C:\\...\\filme.mkv), e não num link."""
+    u = str(url)
+    return not u.startswith(("http://", "https://")) and os.path.isfile(u)
+
+
+MIME_BY_EXT = {".mkv": "video/x-matroska", ".avi": "video/x-msvideo", ".mov": "video/quicktime",
+               ".webm": "video/webm"}
+
+
+def _mime(url):
+    """Tipo que a TV recebe: o .mkv vai como Matroska (mandar como mp4 a TV recusa)."""
+    path = str(url) if is_local_file(url) else urllib.parse.urlsplit(url).path
+    return MIME_BY_EXT.get(os.path.splitext(path.lower())[1], "video/mp4")
+
+
 def _kind(url):
+    if is_local_file(url):
+        return "file"
     path = urllib.parse.urlsplit(url).path.lower()
     if path.endswith(".m3u8"):
         return "hls"
@@ -149,11 +168,14 @@ class Relay:
 
             def _headers(self, src, extra=()):
                 vod = src["kind"] == "file"
-                self.send_header("Content-Type", "video/mp4" if vod else "video/mp2t")
+                self.send_header("Content-Type", src.get("mime", "video/mp4") if vod else "video/mp2t")
                 self.send_header("transferMode.dlna.org", "Streaming")
                 self.send_header("contentFeatures.dlna.org", DLNA_VOD if vod else DLNA_LIVE)
                 if vod:
                     self.send_header("Accept-Ranges", "bytes")
+                if src.get("srt"):
+                    host = self.headers.get("Host", "")
+                    self.send_header("CaptionInfo.sec", f"http://{host}/{src['token']}/video.srt")
                 for k, v in extra:
                     self.send_header(k, v)
                 if not vod:
@@ -162,14 +184,27 @@ class Relay:
 
             def do_HEAD(self):
                 src = self._current()
+                if src and self.path.endswith("/video.srt") and src.get("srt"):
+                    return self._send_srt(src, body=False)
                 if src:
                     self.send_response(200)
                     self._headers(src, [("Content-Length", str(src["size"]))] if src.get("size") else [])
+
+            def _send_srt(self, src, body=True):
+                data = open(src["srt"], "rb").read()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/srt; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                if body:
+                    self.wfile.write(data)
 
             def do_GET(self):
                 src = self._current()
                 if not src:
                     return
+                if self.path.endswith("/video.srt") and src.get("srt"):
+                    return self._send_srt(src)
                 if src["kind"] == "hls":
                     return relay.serve_hls(self, src)
                 if src["kind"] == "file" and src.get("ff"):   # modo madrugada: transcodifica o áudio
@@ -185,8 +220,15 @@ class Relay:
     def set_source(self, url, headers):
         """Troca a fonte; devolve o caminho novo (a TV busca de novo e não reaproveita o anterior)."""
         kind = _kind(url)
-        src = {"url": url, "kind": kind, "edge": url, "size": 0, "token": secrets.token_hex(4), "headers": headers}
-        if kind == "file":   # o link da conta redireciona para um servidor com token: resolve uma vez só
+        src = {"url": url, "kind": kind, "edge": url, "size": 0, "token": secrets.token_hex(4), "headers": headers,
+               "mime": _mime(url)}
+        if is_local_file(url):   # arquivo do PC: o próprio Pudim entrega para a TV, direto do disco
+            src["local"] = url
+            src["size"] = os.path.getsize(url)
+            srt = os.path.splitext(url)[0] + ".srt"
+            if os.path.isfile(srt):   # legenda com o mesmo nome do vídeo: vai junto para a TV
+                src["srt"] = srt
+        elif kind == "file":   # o link da conta redireciona para um servidor com token: resolve uma vez só
             r = self._get(url, allow_redirects=False)
             if r is not None:
                 src["edge"] = urllib.parse.urljoin(url, r.headers.get("Location", url)) if r.is_redirect else url
@@ -207,6 +249,8 @@ class Relay:
             self._close_upstream()
             self.src = src
         ext = {"file": "mp4", "ts": "ts", "hls": "ts"}[kind]
+        if src.get("local"):
+            ext = os.path.splitext(url)[1].lstrip(".").lower() or "mp4"
         return f"/{src['token']}/video.{ext}", kind
 
     def clear(self):
@@ -323,8 +367,43 @@ class Relay:
                 return
             up = new
 
+    def serve_local(self, handler, src, rng):
+        """Arquivo do PC: entrega o pedaço pedido pela TV (Range), para ela poder pular e continuar de onde parou."""
+        size = src["size"]
+        start, end = 0, size - 1
+        m = re.match(r"bytes=(\d*)-(\d*)", rng or "")
+        if m and (m.group(1) or m.group(2)):
+            if m.group(1):
+                start = int(m.group(1))
+                end = min(int(m.group(2)), size - 1) if m.group(2) else size - 1
+            else:
+                start = max(0, size - int(m.group(2)))
+        if start >= size:
+            handler.send_response(416)
+            handler._headers(src, [("Content-Range", f"bytes */{size}"), ("Content-Length", "0")])
+            return
+        handler.send_response(206 if m and (m.group(1) or m.group(2)) else 200)
+        extra = [("Content-Length", str(end - start + 1))]
+        if handler.headers.get("Range"):
+            extra.append(("Content-Range", f"bytes {start}-{end}/{size}"))
+        handler._headers(src, extra)
+        try:
+            with open(src["local"], "rb") as f:
+                f.seek(start)
+                left = end - start + 1
+                while left > 0 and self.src is src:
+                    chunk = f.read(min(262144, left))
+                    if not chunk:
+                        break
+                    handler.wfile.write(chunk)
+                    left -= len(chunk)
+        except OSError:
+            pass   # a TV fechou: pulou para outro ponto ou parou
+
     def serve_raw(self, handler, src, rng):
         """Repasse direto (sem mexer no áudio): canais ao vivo e filmes fora do modo madrugada."""
+        if src.get("local"):
+            return self.serve_local(handler, src, rng)
         up = self.open_upstream(src, rng)
         if up is None:
             handler.send_response(503)
@@ -467,7 +546,7 @@ class TvCast(QObject):
         return self._send(item, url, list(getattr(item, "opts", []) or []), int(position or 0))
 
     def _send(self, item, url, opts, position):
-        if not str(url).startswith(("http://", "https://")):
+        if not (str(url).startswith(("http://", "https://")) or is_local_file(url)):
             return False
         headers = {}
         for o in opts:
@@ -532,14 +611,21 @@ class TvCast(QObject):
             def try_play(conv):
                 """Manda a URI para a TV e espera até 20 s começar. 'ok' / 'timeout' / 'cancel'."""
                 if vod:
-                    mime, flags, cls = ("video/mpeg", DLNA_CONV, ".movie") if conv else ("video/mp4", DLNA_VOD, ".movie")
+                    mime, flags, cls = (("video/mpeg", DLNA_CONV, ".movie") if conv
+                                        else (self.relay.src.get("mime", "video/mp4"), DLNA_VOD, ".movie"))
                 else:
                     mime, flags, cls = "video/mp2t", DLNA_LIVE, ".videoBroadcast"
+                sub = ""
+                if vod and not conv and self.relay.src and self.relay.src.get("srt"):
+                    srt_link = escape(link.rsplit("/", 1)[0] + "/video.srt")
+                    sub = (f'<sec:CaptionInfoEx sec:type="srt">{srt_link}</sec:CaptionInfoEx>'
+                           f'<res protocolInfo="http-get:*:text/srt:*">{srt_link}</res>')
                 didl = ('<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" '
-                        'xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">'
+                        'xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" '
+                        'xmlns:sec="http://www.sec.co.kr/">'
                         f'<item id="1" parentID="0" restricted="1"><dc:title>{escape(name)}</dc:title>'
                         f'<upnp:class>object.item.videoItem{cls}</upnp:class>'
-                        f'<res protocolInfo="http-get:*:{mime}:{flags}">{escape(link)}</res>'
+                        f'<res protocolInfo="http-get:*:{mime}:{flags}">{escape(link)}</res>{sub}'
                         '</item></DIDL-Lite>')
                 soap(ctrl, "Stop", timeout=8)
                 code, body = soap(ctrl, "SetAVTransportURI",

@@ -1,6 +1,7 @@
 """Janela principal do IPTV Player."""
 import json
 import math
+import os
 import random
 import re
 import threading
@@ -747,6 +748,11 @@ class MainWindow(QMainWindow):
         a.setChecked(self.skip_cb.isChecked())
         m.addSeparator()
         act(m, self.tv_btn, "Mandar pra TV   Ctrl+Shift+T", "tv")
+        local = self._local_video()
+        a = m.addAction(icon("chat", "text", 16), "Gerar legenda em português (filme do PC)", self.generate_subtitles)
+        a.setEnabled(bool(local) and not (self._subjob and self._subjob.running))
+        if local and os.path.isfile(os.path.splitext(local)[0] + ".srt"):
+            a.setText("Gerar a legenda em português de novo (já tem uma)")
         m.addAction(icon("chat", "text", 16), "Pudinho, o assistente   Ctrl+J", self.toggle_chat)
         m.addAction(icon("moon", "text", 16), "Apagar a tela do PC   Ctrl+Shift+B", lambda: self.blackout.start())
         a = m.addAction(icon("timer", "text", 16), "Dormir quando o filme na TV acabar")
@@ -817,6 +823,8 @@ class MainWindow(QMainWindow):
                     out += parse_m3u(path)[0]
                 except OSError:
                     pass
+            if key == src.main_key(custom):   # a minha_lista entra junto com a principal
+                out += self._extra_channels()
         return out
 
     def _open_channels(self):
@@ -1192,11 +1200,24 @@ class MainWindow(QMainWindow):
                 self.playlists[key] = parse_m3u(path)
             except OSError:
                 self.playlists[key] = ([], {})
+            if key == src.main_key(self.cfg["custom_sources"]):
+                self.playlists[key][0].extend(self._extra_channels())
             if src.is_vod_key(key) and time.time() - path.stat().st_mtime > VOD_REFRESH:
                 QTimer.singleShot(0, lambda: self.update_lists([key]))  # mostra a cópia antiga enquanto baixa
             if set(header_epg_urls(self.playlists[key][1]) + src.FAST_EPG.get(key, [])) - self._epg_urls_loaded:
                 QTimer.singleShot(0, self._reload_epg)
         return self.playlists[key][0]
+
+    def _extra_channels(self):
+        """Filmes e séries das listas da pasta minha_lista, que entram dentro da lista principal."""
+        out = []
+        for f in src.extras_files():
+            try:
+                out += parse_m3u(f)[0]
+            except OSError:
+                log.warning("Não consegui ler %s", f.name)
+        self._extra_urls = {c.url for c in out}
+        return out
 
     def _arrived_channels(self):
         """Filmes e séries que entraram nas contas Xtream nos últimos dias, os mais novos primeiro."""
@@ -3328,7 +3349,11 @@ class MainWindow(QMainWindow):
             st = self.status_of(c.url)
             q = int(re.sub(r"\D", "", c.quality) or 0)
             return (st == "ok", st != "dead", q)
+        extras = getattr(self, "_extra_urls", set())
+
         def key(c):
+            if c.url in extras:  # itens da minha_lista nunca somem por "repetidos"
+                return f"extra:{c.group}:{c.url}"
             if c.tvg_id:  # mesma emissora em outra qualidade: AajTak.in@SD = AajTak.in@HD
                 base, _, feed = c.tvg_id.lower().partition("@")
                 return f"id:{base}@{re.sub(r'(fhd|uhd|hd|sd|4k)$', '', feed)}"
@@ -4244,6 +4269,42 @@ class MainWindow(QMainWindow):
                                        "filme acabar" if self.cfg["sleep_after_tv"] else "") + "."
                                        if color == "ok" else ""))
         self._info(text, 8)
+
+    # --- legenda em português para filme do PC (funciona também passando na TV)
+    _subjob = None
+
+    def _local_video(self):
+        """Caminho do filme do PC que está tocando (aqui ou na TV), ou ""."""
+        item = self.tvcast.channel if self.tvcast.active else self.current
+        url = str(getattr(item, "url", "") or "")
+        return url if url and not url.startswith(("http://", "https://")) and os.path.isfile(url) else ""
+
+    def generate_subtitles(self):
+        video = self._local_video()
+        if not video or (self._subjob and self._subjob.running):
+            return
+        from .subgen import SubtitleJob
+        self._subjob = SubtitleJob(video, self)
+        self._subjob.status.connect(lambda t: self._info(f"Legenda: {t}", 30))
+        self._subjob.finished.connect(lambda srt, err, v=video: self._subtitles_done(v, srt, err))
+        self._info("Legenda: começando… (um filme de 1h30 leva uns 15 a 30 minutos; pode continuar assistindo)", 30)
+        self._subjob.start()
+
+    def _subtitles_done(self, video, srt, err):
+        if err:
+            return self._info(f"Não deu para gerar a legenda: {err}", 12)
+        if self.tvcast.active and str(getattr(self.tvcast.channel, "url", "")) == video:
+            item, pos = self.tvcast.channel, int(self.tvcast.pos or 0)
+            self._info("Legenda pronta! Mandando o filme de novo para a TV, agora com legenda, do mesmo ponto.", 10)
+            self.tvcast.start_vod(item, video, pos)
+            return
+        if self.current is not None and str(self.current.url) == video:
+            try:
+                from pathlib import Path
+                self.player.add_slave(0, Path(srt).as_uri(), True)   # 0 = legenda
+            except Exception:  # noqa: BLE001
+                log.exception("Legenda: não deu para carregar no player")
+        self._info("Legenda em português pronta! Da próxima vez que abrir o filme, ela já aparece.", 10)
 
     def restart_app(self):
         """Fecha salvando tudo e abre de novo: carrega o código e as listas novas sem fechar na mão."""

@@ -163,6 +163,34 @@ def vod_keys(custom_sources):
     return [custom_key(s, part) for s in custom_sources for part, *_ in vod_parts(s)]
 
 
+# listas do próprio usuário que entram DENTRO da lista principal (não viram uma lista à parte):
+# cada .m3u desta pasta é juntado à primeira lista da operadora
+EXTRAS_DIR = BASE / "minha_lista"
+
+
+def extras_files():
+    return sorted(EXTRAS_DIR.glob("*.m3u")) if EXTRAS_DIR.is_dir() else []
+
+
+def main_key(custom_sources):
+    """A lista principal (a primeira lista da operadora, baixada da internet), ou None."""
+    for s in custom_sources:
+        if is_remote(s["url"]):
+            return custom_key(s)
+    return None
+
+
+def drop_absorbed(custom_sources):
+    """Tira do menu as listas locais que foram levadas para dentro da principal (pasta minha_lista).
+    Devolve True se mudou algo."""
+    names = {f.name.lower() for f in extras_files()}
+    keep = [s for s in custom_sources if is_remote(s["url"]) or Path(s["url"]).name.lower() not in names]
+    if len(keep) == len(custom_sources):
+        return False
+    custom_sources[:] = keep
+    return True
+
+
 def custom_key(src, part=""):
     return CUSTOM_PREFIX + src["id"] + (f"/{part}" if part else "")
 

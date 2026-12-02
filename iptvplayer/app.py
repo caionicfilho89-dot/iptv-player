@@ -46,6 +46,9 @@ def main():
     use_windows_tls()
     app.setStyle("Fusion")
     cfg = Config()
+    from . import sources as _src
+    if _src.drop_absorbed(cfg["custom_sources"]):
+        cfg.save()  # listas levadas para dentro da principal saem do menu
     if cfg["only_my_lists"]:
         from . import sources
         sources.only_my_lists()

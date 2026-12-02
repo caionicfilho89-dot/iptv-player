@@ -34,6 +34,20 @@ def catalog_fold(text):
     return unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode().lower()
 
 
+_SOUND_RULES = (("ph", "f"), ("th", "t"), ("ch", "x"), ("sh", "x"), ("y", "i"), ("k", "c"), ("w", "v"),
+                ("qu", "c"), ("z", "s"), ("ç", "s"), ("h", ""))
+
+
+def sound_fold(text):
+    """Busca que perdoa grafia: "thanatomorfose" acha "Thanatomorphose", "dawsons" acha "Dawson's"."""
+    t = catalog_fold(text).replace("'", "").replace("`", "")
+    for a, b in _SOUND_RULES:
+        t = t.replace(a, b)
+    t = re.sub(r"[^a-z0-9 ]", " ", t)
+    t = re.sub(r"(.)\1+", r"\1", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
 def clean_catalog_label(text):
     text = str(text or "").strip()
     while text and not text[0].isalnum() and text[0] not in "[(":
@@ -185,6 +199,7 @@ class ContentCatalog:
                 child.indices.append(index)
                 node = child
         self.search_names = [catalog_fold(c.name) for c in channels]
+        self._sound_names = [sound_fold(c.name) for c in channels]   # montado aqui, fora da tela (leva ~1 s)
         self._title_logos = {}
         self.bad_logos = self._find_bad_logos()
         self.validate()
@@ -271,9 +286,18 @@ class ContentCatalog:
                 out["titles"].append(node)
         out["titles"].sort(key=lambda n: n.indices[0])
         del out["titles"][limit:]
-        for i, name in enumerate(self.search_names):
-            if q not in name:
-                continue
+        hits = [i for i, name in enumerate(self.search_names) if q in name]
+        if not hits and not out["titles"]:
+            # nada com a grafia exata: tenta pelo som ("thanatomorfose" -> "Thanatomorphose")
+            sq = sound_fold(query)
+            if len(sq) >= 3:
+                hits = [i for i, name in enumerate(self._sound_names) if sq in name]
+                for path, node in self.nodes.items():
+                    if len(path) == 3 and is_title_level(path[:2]) and sq in sound_fold(node.label):
+                        out["titles"].append(node)
+                del out["titles"][limit:]
+        for i in hits:
+            name = self.search_names[i]
             ch = self.channels[i]
             root = catalog_path(ch)[0]
             bucket = {MOVIES: "movies", LIVE: "live", RADIOS: "live"}.get(root)
