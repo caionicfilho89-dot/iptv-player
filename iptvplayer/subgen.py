@@ -101,13 +101,18 @@ def load_model():
     return WhisperModel(str(path), device="cpu", compute_type="int8", cpu_threads=threads), f"processador ({threads} núcleos)"
 
 
-def generate(video, status=print):
-    """Gera o .srt em português ao lado do vídeo. Devolve o caminho."""
+def generate(video, status=print, progress=None):
+    """Gera o .srt em português ao lado do vídeo. Devolve o caminho.
+    progress(fração 0-1): ler o áudio 0-5%, ouvir 5-92%, traduzir 92-100%."""
     video = Path(video)
     out = srt_path(video)
+    prog = progress or (lambda _f: None)
+    prog(0.0)
+    status("Carregando a IA de legendas…")
     model, where = load_model()
     status("Lendo o áudio do filme…")
     audio = decode_audio(video)
+    prog(0.05)
     status(f"Ouvindo o filme com a IA ({where})…")
     segments, info = model.transcribe(audio, vad_filter=True, beam_size=5, word_timestamps=True,
                                       condition_on_previous_text=False)
@@ -121,17 +126,23 @@ def generate(video, status=print):
             words = [w for w in (s.words or []) if w.word.strip()]
             start, end = (words[0].start, words[-1].end) if words else (s.start, s.end)   # hora exata da fala
             segs.append((start, end, text))
-        if total and time.monotonic() - last > 15:
+        if total and time.monotonic() - last > 2:
             last = time.monotonic()
-            done = s.end / total
+            done = min(1.0, s.end / total)
             eta = (time.monotonic() - t0) / max(done, 1e-6) * (1 - done)
-            status(f"Ouvindo: {done:.0%} do filme (faltam ~{eta / 60:.0f} min)")
+            prog(0.05 + 0.87 * done)
+            left = f"faltam ~{eta / 60:.0f} min" if eta >= 90 else "falta menos de 2 min"
+            status(f"Ouvindo o filme: {done:.0%} ({left})")
     if not segs:
         raise RuntimeError("não ouvi fala nenhuma no filme")
     if src != TARGET:
         status(f"Traduzindo {len(segs)} falas para o português…")
-        texts = _translate_all([t for _a, _b, t in segs], src,
-                               lambda d, n: status(f"Traduzindo: {d} de {n} falas"))
+        prog(0.92)
+
+        def tr_step(d, n):
+            prog(0.92 + 0.08 * d / max(n, 1))
+            status(f"Traduzindo para o português: {d} de {n} falas")
+        texts = _translate_all([t for _a, _b, t in segs], src, tr_step)
     else:
         texts = [t for _a, _b, t in segs]
     tmp = out.with_suffix(".srt.part")
@@ -145,13 +156,9 @@ def generate(video, status=print):
             f.write(f"{n}\n{_clock(a)} --> {_clock(max(end, a + 0.8))}\n{_wrap(text)}\n\n")
     os.replace(tmp, out)
     log.info("Legenda gerada: %s (%d falas, idioma %s)", out.name, len(segs), src)
-    status(f"Pronto: {out}")
+    prog(1.0)
+    status(f"Pronto! {len(segs)} falas em português.")
     return out
-
-
-if __name__ == "__main__":
-    sys.stdout.reconfigure(encoding="utf-8")
-    generate(sys.argv[1], status=lambda m: print(time.strftime("%H:%M:%S"), m, flush=True))
 
 
 try:
@@ -164,8 +171,9 @@ except ImportError:  # pragma: no cover - só a linha de comando
 
 
 class SubtitleJob(QObject):
-    """Gera a legenda numa tarefa e avisa a tela: status(texto) durante; finished(srt, erro) no fim."""
+    """Gera a legenda numa tarefa e avisa a tela: status(texto) e progress(0-1) durante; finished(srt, erro) no fim."""
     status = pyqtSignal(str)
+    progress = pyqtSignal(float)
     finished = pyqtSignal(str, str)
 
     def __init__(self, video, parent=None):
@@ -179,7 +187,7 @@ class SubtitleJob(QObject):
 
         def work():
             try:
-                out = generate(self.video, status=self.status.emit)
+                out = generate(self.video, status=self.status.emit, progress=self.progress.emit)
                 self.finished.emit(str(out), "")
             except Exception as e:  # noqa: BLE001
                 log.exception("Legenda do arquivo")
@@ -187,3 +195,64 @@ class SubtitleJob(QObject):
             finally:
                 self.running = False
         threading.Thread(target=work, name="gerar-legenda", daemon=True).start()
+
+
+def progress_window(job, title):
+    """Janelinha com a barra de progresso da legenda (fica por cima, pode continuar usando o PC)."""
+    from PyQt6.QtCore import Qt, QTimer
+    from PyQt6.QtWidgets import QLabel, QProgressBar, QPushButton, QVBoxLayout, QWidget
+
+    w = QWidget(None, Qt.WindowType.Tool | Qt.WindowType.WindowStaysOnTopHint)
+    w.setWindowTitle("Legenda em português")
+    w.setMinimumWidth(460)
+    lay = QVBoxLayout(w)
+    name = QLabel(f"<b>{title}</b>")
+    name.setWordWrap(True)
+    lay.addWidget(name)
+    bar = QProgressBar()
+    bar.setRange(0, 1000)
+    bar.setFormat("%p%")
+    bar.setMinimumHeight(26)
+    lay.addWidget(bar)
+    text = QLabel("Começando…")
+    text.setWordWrap(True)
+    lay.addWidget(text)
+    close = QPushButton("Fechar")
+    close.clicked.connect(w.close)
+    close.hide()
+    lay.addWidget(close)
+    job.status.connect(text.setText)
+    job.progress.connect(lambda f: bar.setValue(int(f * 1000)))
+
+    def done(srt, err):
+        if err:
+            text.setText(f"Não deu para gerar a legenda: {err}")
+        else:
+            bar.setValue(1000)
+            text.setText(text.text() + "\nA legenda já aparece no Pudim e vai junto para a TV.")
+        close.show()
+        QTimer.singleShot(20000, w.close)
+    job.finished.connect(done)
+    w.show()
+    return w
+
+
+def _say(msg):
+    if sys.stdout is not None:   # sem console (pythonw): só a janela mostra o andamento
+        print(time.strftime("%H:%M:%S"), msg, flush=True)
+
+
+if __name__ == "__main__":
+    if sys.stdout is not None:
+        sys.stdout.reconfigure(encoding="utf-8")
+    if "--janela" in sys.argv:   # com a barra de progresso
+        from PyQt6.QtWidgets import QApplication
+        app = QApplication(sys.argv)
+        video = next(a for a in sys.argv[1:] if a != "--janela")
+        job = SubtitleJob(video)
+        win = progress_window(job, Path(video).stem.replace(".", " "))
+        job.status.connect(_say)
+        job.finished.connect(lambda *_a: QApplication.instance().setQuitOnLastWindowClosed(True))
+        job.start()
+        sys.exit(app.exec())
+    generate(sys.argv[1], status=_say)

@@ -4283,11 +4283,12 @@ class MainWindow(QMainWindow):
         video = self._local_video()
         if not video or (self._subjob and self._subjob.running):
             return
-        from .subgen import SubtitleJob
+        from .subgen import SubtitleJob, progress_window
         self._subjob = SubtitleJob(video, self)
-        self._subjob.status.connect(lambda t: self._info(f"Legenda: {t}", 30))
+        item = self.tvcast.channel if self.tvcast.active else self.current
+        self._subwin = progress_window(self._subjob, getattr(item, "name", "") or os.path.basename(video))
         self._subjob.finished.connect(lambda srt, err, v=video: self._subtitles_done(v, srt, err))
-        self._info("Legenda: começando… (um filme de 1h30 leva uns 15 a 30 minutos; pode continuar assistindo)", 30)
+        self._info("Gerando a legenda em português: acompanhe pela janelinha (pode continuar assistindo).", 10)
         self._subjob.start()
 
     def _subtitles_done(self, video, srt, err):
