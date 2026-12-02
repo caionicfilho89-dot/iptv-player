@@ -12,7 +12,7 @@ from dataclasses import replace
 from html import escape as html_escape
 from pathlib import Path
 
-from PyQt6.QtCore import QByteArray, QEvent, QPoint, QRect, QSize, Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import QByteArray, QEvent, QFileSystemWatcher, QPoint, QRect, QSize, Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import (QColor, QCursor, QDesktopServices, QFont, QGuiApplication, QImage, QKeySequence, QPixmap,
                          QShortcut)
 from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkReply
@@ -295,6 +295,7 @@ class MainWindow(QMainWindow):
         self._select_category(self.cfg["last_category"])
         self.go_home()
         QTimer.singleShot(200, self._rebuild_library)
+        self._watch_mylist()
         QTimer.singleShot(1500, lambda: self._reload_epg())
         QTimer.singleShot(4000, self._auto_update_lists)
         self.list_timer = QTimer(self, interval=3600 * 1000, timeout=self._auto_update_lists)
@@ -1207,6 +1208,37 @@ class MainWindow(QMainWindow):
             if set(header_epg_urls(self.playlists[key][1]) + src.FAST_EPG.get(key, [])) - self._epg_urls_loaded:
                 QTimer.singleShot(0, self._reload_epg)
         return self.playlists[key][0]
+
+    def _watch_mylist(self):
+        """Filme novo na pasta minha_lista (download que terminou): aparece no Pudim sem reiniciar."""
+        src.EXTRAS_DIR.mkdir(exist_ok=True)
+        self._mylist_watch = QFileSystemWatcher(self)
+        self._mylist_timer = QTimer(self, singleShot=True, interval=2000, timeout=self._mylist_changed)
+        self._mylist_watch.directoryChanged.connect(lambda _p: self._mylist_timer.start())
+        self._mylist_watch.fileChanged.connect(lambda _p: self._mylist_timer.start())
+        self._mylist_watch.addPath(str(src.EXTRAS_DIR))
+        self._mylist_files()
+
+    def _mylist_files(self):
+        watched = set(self._mylist_watch.files())
+        for f in src.extras_files():
+            if str(f) not in watched:
+                self._mylist_watch.addPath(str(f))
+
+    def _mylist_changed(self):
+        self._mylist_files()   # arquivo regravado sai do watcher: põe de novo
+        key = src.main_key(self.cfg["custom_sources"])
+        if not key:
+            return
+        before = len(getattr(self, "_extra_urls", ()) or ())
+        self.playlists.pop(key, None)
+        if self.category == key:
+            self._select_category(key, from_nav=None)
+        self._rebuild_library()
+        now = len({c.url for c in self._extra_channels()})
+        log.info("minha_lista mudou: %d -> %d itens", before, now)
+        if now > before:
+            self._info("📥 <b>Filme novo na sua lista!</b> Está em Filmes › Meus filmes.", 10)
 
     def _extra_channels(self):
         """Filmes e séries das listas da pasta minha_lista, que entram dentro da lista principal."""
