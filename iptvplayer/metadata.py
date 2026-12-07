@@ -16,8 +16,10 @@ from PyQt6.QtCore import QObject, pyqtSignal
 
 from .catalog import catalog_fold, series_parts
 from .log import log
-from .paths import CACHE
+from .paths import BASE, CACHE
 
+# capa e sinopse dos filmes que o usuário pôs no Pudim (arquivos do PC): {link do arquivo: {plot, genre, …}}
+LOCAL_INFO_FILE = BASE / "minha_lista" / "info.json"
 SERIES_FILE = CACHE / "info_series.json"
 MOVIES_FILE = CACHE / "info_filmes.json"
 RECAP_DIR = CACHE / "recaps"          # sinopses por episódio (para o resumo "o que rolou até aqui")
@@ -357,8 +359,26 @@ class MetaService(QObject):
             pass
         return out
 
+    def _local_info(self, url):
+        """Sinopse escrita à mão em minha_lista/info.json (relida quando o arquivo muda)."""
+        try:
+            mtime = LOCAL_INFO_FILE.stat().st_mtime
+        except OSError:
+            return None
+        if getattr(self, "_local_mtime", None) != mtime:
+            try:
+                raw = json.loads(LOCAL_INFO_FILE.read_text(encoding="utf8"))
+            except (OSError, ValueError):
+                raw = {}
+            self._local = {k: _clean(v) for k, v in raw.items() if isinstance(v, dict)}
+            self._local_mtime = mtime
+        return self._local.get(url)
+
     def movie_info(self, ch, fetch=True):
         """Informações do filme; se ainda não tem, busca em segundo plano (avisa por movie_ready)."""
+        local = self._local_info(ch.url)
+        if local:
+            return local
         sid = stream_id(ch.url) if self.owns(ch.url) or not self.account else ""
         if not sid:
             return None

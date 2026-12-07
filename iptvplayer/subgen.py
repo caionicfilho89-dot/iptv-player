@@ -63,6 +63,24 @@ def _translate_all(lines, src, progress=None):
     return out
 
 
+def original_audio(streams):
+    """Com mais de um áudio (ex.: dublagem italiana + inglês), o inglês, que costuma ser o original; senão o 1º."""
+    for s in streams:
+        if (s.metadata.get("language") or "").lower() in ("eng", "en"):
+            return s
+    return streams[0]
+
+
+def audio_languages(video):
+    """Idiomas das faixas de áudio do arquivo (["ita", "eng"]), ou [] se não der para ler."""
+    try:
+        import av
+        with av.open(str(video), mode="r") as container:
+            return [(s.metadata.get("language") or "").lower() for s in container.streams.audio]
+    except Exception:  # noqa: BLE001
+        return []
+
+
 def decode_audio(video, rate=16000):
     """Áudio do vídeo em mono 16 kHz (float32), lido com o PyAV. A função do próprio faster-whisper usa uma opção
     que a versão instalada do PyAV não tem."""
@@ -70,7 +88,7 @@ def decode_audio(video, rate=16000):
     import numpy as np
     chunks = []
     with av.open(str(video), mode="r") as container:
-        stream = container.streams.audio[0]
+        stream = original_audio(container.streams.audio)
         resampler = av.audio.resampler.AudioResampler(format="s16", layout="mono", rate=rate)
         for frame in container.decode(stream):
             for out in resampler.resample(frame):

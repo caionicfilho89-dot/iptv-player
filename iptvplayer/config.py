@@ -70,6 +70,11 @@ DEFAULTS = {
     "auto_scan": True, "last_full_scan": 0, "merge_dupes": True,
     "kids": False, "kids_pin": "", "kids_cats": ["infantil"],
     "only_my_lists": False,  # só as listas do usuário (sem as categorias embutidas e serviços grátis)
+    # previsão do tempo no Início (weather.py): cidade escolhida clicando no chip do tempo
+    "weather": True, "weather_city": "Bauru", "weather_label": "Bauru, São Paulo",
+    "weather_lat": -22.3147, "weather_lon": -49.0606,
+    "fala_auto": True,  # a IA ouve cada gravação nova para a busca por fala (fala.py)
+    "pc_status": True,  # estado do PC no Início (pcstatus.py): processador, memória, disco e placa de vídeo
 }
 
 

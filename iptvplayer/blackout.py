@@ -89,8 +89,30 @@ class Blackout:
                 callback()
 
 
+ES_CONTINUOUS, ES_SYSTEM_REQUIRED, ES_AWAYMODE_REQUIRED = 0x80000000, 0x00000001, 0x00000040
+_awake = False
+
+
+def keep_pc_awake(on):
+    """Enquanto o filme passa na TV, o Windows não pode suspender o PC por "ninguém mexer" (é o PC que manda o vídeo
+    para a TV: se ele dorme, o filme para). A tela pode apagar normalmente. Chamar sempre da thread principal."""
+    global _awake
+    on = bool(on)
+    if on == _awake:
+        return
+    flags = ES_CONTINUOUS | ((ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED) if on else 0)
+    try:
+        if not ctypes.windll.kernel32.SetThreadExecutionState(flags) and on:
+            ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
+        _awake = on
+        log.info("PC %s", "não vai dormir enquanto passa na TV" if on else "pode dormir de novo")
+    except (AttributeError, OSError):
+        pass   # fora do Windows
+
+
 def sleep_pc():
     """Põe o PC para dormir (suspender)."""
+    keep_pc_awake(False)
     log.info("Pondo o PC para dormir: o filme na TV acabou")
     try:
         ctypes.windll.powrprof.SetSuspendState(0, 1, 0)

@@ -1,5 +1,6 @@
 """Download terminou (o qBittorrent chama este programa): os vídeos entram em Filmes › Meus filmes do Pudim
-(ou Séries, se o nome tiver S01E02) e ganham legenda em português, com a janelinha de progresso.
+(ou Séries, se o nome tiver S01E02), ganham capa e sinopse (autoinfo) e legenda em português, com a janelinha
+de progresso.
 
 O qBittorrent chama:  pythonw ao_terminar_download.py "%F"   (%F = arquivo ou pasta do download)
 """
@@ -16,6 +17,9 @@ LOG_FILE = DATA_DIR / "downloads_automaticos.log"
 VIDEO_EXT = {".mp4", ".mkv", ".avi", ".mov", ".m4v", ".wmv", ".webm"}
 MIN_SIZE = 50 * 1024 * 1024        # menos que isso é amostra/trailer
 EPISODE_RE = re.compile(r"\bS(\d{1,2})\s*E(\d{1,3})\b", re.I)
+# produtoras e marcas de filme adulto no nome do arquivo/pasta: vai para Adultos, não para Meus filmes
+ADULT_RE = re.compile(r"(?<![a-z])(xxx|dorcel|brazzers|blacked|vixen|tushy|bangbros|realitykings|naughtyamerica|"
+                      r"private\.com|evilangel|pornhub|onlyfans)(?![a-z])", re.I)
 YEAR_RE = re.compile(r"\b(19[2-9]\d|20[0-4]\d)\b")
 JUNK_RE = re.compile(r"\b(2160p|1080p|720p|480p|4k|uhd|hdr|web[- ]?dl|webrip|bluray|brrip|bdrip|dvdrip|hdtv|"
                      r"x264|x265|h\.?264|h\.?265|hevc|aac\d?(\.\d)?|ac3|dts|ddp?\d?(\.\d)?|proper|repack|"
@@ -72,6 +76,23 @@ def nice_name(stem):
     return (f"{title} ({year.group(1)})" if year else title), False
 
 
+PT_WORDS = (" não ", " você ", " está ", " isso ", " que ", " é ", " com ", " para ", " mas ")
+OTHER_WORDS = (" the ", " you ", " is ", " and ", " what ", " this ", " i'm ", " que ", " el ", " la ", " le ",
+               " les ", " der ", " und ", " di ", " che ")
+
+
+def is_portuguese(srt):
+    """A legenda .srt está em português? (conta palavras comuns; legendas de torrent vêm muito em inglês)."""
+    try:
+        text = srt.read_text(encoding="utf-8-sig", errors="ignore")
+    except OSError:
+        return True
+    words = " " + re.sub(r"[\d:,\->]+", " ", text.lower()).replace("\n", " ") + " "
+    pt = sum(words.count(w) for w in PT_WORDS)
+    other = sum(words.count(w) for w in OTHER_WORDS if w not in PT_WORDS)
+    return pt >= other
+
+
 def add_to_list(video):
     """Põe o vídeo na lista (se ainda não estiver). Devolve o nome que ficou."""
     EXTRAS_DIR.mkdir(exist_ok=True)
@@ -80,10 +101,19 @@ def add_to_list(video):
     if url in text.splitlines():
         return None
     name, episode = nice_name(video.stem)
-    group = "Series | Meus downloads" if episode else "Filmes | Meus filmes"
+    if ADULT_RE.search(str(video)):
+        group = "Filmes | Adultos"
+    else:
+        group = "Series | Meus filmes" if episode else "Filmes | Meus filmes"
     if not text.endswith("\n"):
         text += "\n"
-    text += f'#EXTINF:-1 group-title="{group}",{name}\n{url}\n'
+    text += f'#EXTINF:-1 group-title="{group}",{name}\n'
+    # dublagem + áudio original no mesmo arquivo: toca o inglês (o player começa pela 1ª faixa, a dublada)
+    from .subgen import audio_languages
+    langs = audio_languages(video)
+    if len(langs) > 1 and "eng" in langs:
+        text += "#EXTVLCOPT:audio-language=eng\n"
+    text += f"{url}\n"
     tmp = LIST_FILE.with_suffix(".tmp")
     tmp.write_text(text, encoding="utf-8")
     tmp.replace(LIST_FILE)
@@ -101,6 +131,17 @@ def main(path):
         name = add_to_list(v)
         say(f"  {'na lista do Pudim: ' + name if name else 'já estava na lista: ' + v.name}")
         added.append((v, name or v.stem))
+    try:   # capa e sinopse (Wikidata/Wikipédia); sem internet fica para o próximo download
+        from .autoinfo import fill_missing
+        fill_missing(log=say)
+    except Exception as exc:  # noqa: BLE001
+        say(f"  capa/sinopse: {exc}")
+    for v, _n in added:   # legenda que veio no download em outro idioma: guarda com outro nome e gera a nossa
+        srt = v.with_suffix(".srt")
+        if srt.exists() and not is_portuguese(srt):
+            keep = v.with_suffix(".original.srt")
+            srt.replace(keep)
+            say(f"  legenda que veio no download não é em português: guardada como {keep.name}")
     todo = [(v, n) for v, n in added if not v.with_suffix(".srt").exists()]
     if not todo:
         return 0

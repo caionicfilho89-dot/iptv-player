@@ -41,7 +41,9 @@ from .config import DEAD_TTL, Config
 from .discovery import MAX_ALT_TRIES, ExploredSet, LinkIndex, NewChannels, ScanProgress, list_urls
 from .discovery import _norm_name as norm_channel_name
 from .dialogs import AddListDialog, GuideDialog, KidsDialog, SeriesDialog, SettingsDialog, pin_hash
-from .epg import EpgManager
+from .epg import EpgManager, country_guides, wanted
+from .fala import FalaDialog, FalaIndexer
+from .netspeed import SpeedTester, fmt_mbps, need_for, quality_of
 from .epggrid import EpgGridDialog
 from .health import Health
 from .browse import BrowsePage
@@ -232,6 +234,12 @@ class MainWindow(QMainWindow):
         self.player = self.instance.media_player_new()
         self._trailer = None     # janela do trailer (criada quando pedem a primeira vez)
         self.recorder = Recorder(self.instance)
+        # busca pelo que foi falado (fala.py): a IA ouve as gravações; espera quando a legenda/dublagem usa a IA
+        self.fala = FalaIndexer(self.cfg, busy=lambda: bool(self.captions or self.dubber or
+                                                            (self._subjob and self._subjob.running)), parent=self)
+        # teste de internet (netspeed.py): sozinho só com nada tocando; também quando um canal trava
+        self.speed = SpeedTester(is_playing=lambda: bool(self.player.is_playing() or self.tvcast.active
+                                                         or self.recorder.active), parent=self)
         self.tvcast = TvCast(self.cfg, self)    # "Mandar pra TV": o canal passa na TV Samsung pela rede de casa
         self.tvcast.status.connect(self._on_tvcast_status)
         self.tvcast.progress.connect(self._on_tvcast_progress)
@@ -409,6 +417,8 @@ class MainWindow(QMainWindow):
         self.video = VideoFrame()
         self.video.doubleClicked.connect(self.toggle_fullscreen)
         rl.addWidget(self.video, 1)
+        self._player_lay = rl        # o painel "Passando na TV" entra aqui, no lugar do vídeo
+        self.tv_panel = None
         self.zap_bar = QProgressBar(textVisible=False)
         self.zap_bar.setVisible(False)
         rl.addWidget(self.zap_bar)
@@ -638,6 +648,8 @@ class MainWindow(QMainWindow):
 
     # ================================================================ tela Início (estilo Netflix)
     def _build_home_bar(self):
+        self.home.pc.attach_speed(self.speed)
+        self.speed.result.connect(self._on_speed_result)
         bar = self.home.extra_bar
         self.side_lbl.setMaximumWidth(280)
         bar.addWidget(self.side_lbl)
@@ -662,6 +674,7 @@ class MainWindow(QMainWindow):
         m.addAction(icon("plus", "text", 16), "Adicionar lista ou conta…", self.add_list)
         m.addAction(icon("phone", "text", 16), "Controle pelo celular", self.open_remote)
         m.addAction(icon("trophy", "text", 16), "Retrospectiva", self.open_stats)
+        m.addAction(icon("search", "text", 16), "Buscar pelo que foi falado   Ctrl+Shift+F", self.open_fala)
         m.addAction(icon("smile", "text", 16), "Sair do modo infantil" if self.cfg["kids"] else "Modo infantil",
                     self.toggle_kids)
         m.addSeparator()
@@ -755,6 +768,7 @@ class MainWindow(QMainWindow):
         if local and os.path.isfile(os.path.splitext(local)[0] + ".srt"):
             a.setText("Gerar a legenda em português de novo (já tem uma)")
         m.addAction(icon("chat", "text", 16), "Pudinho, o assistente   Ctrl+J", self.toggle_chat)
+        m.addAction(icon("search", "text", 16), "Buscar pelo que foi falado   Ctrl+Shift+F", self.open_fala)
         m.addAction(icon("moon", "text", 16), "Apagar a tela do PC   Ctrl+Shift+B", lambda: self.blackout.start())
         a = m.addAction(icon("timer", "text", 16), "Dormir quando o filme na TV acabar")
         a.setCheckable(True)
@@ -1026,6 +1040,7 @@ class MainWindow(QMainWindow):
         sc("Ctrl+B", self.last_channel)
         sc("Ctrl+Shift+S", self.surprise)
         sc("Ctrl+Shift+H", self.open_stats)
+        sc("Ctrl+Shift+F", self.open_fala)
 
     def _focus_search(self):
         box = self.home.search if self.stack.currentWidget() is self.home else self.search
@@ -1205,7 +1220,8 @@ class MainWindow(QMainWindow):
                 self.playlists[key][0].extend(self._extra_channels())
             if src.is_vod_key(key) and time.time() - path.stat().st_mtime > VOD_REFRESH:
                 QTimer.singleShot(0, lambda: self.update_lists([key]))  # mostra a cópia antiga enquanto baixa
-            if set(header_epg_urls(self.playlists[key][1]) + src.FAST_EPG.get(key, [])) - self._epg_urls_loaded:
+            full, part = self._playlist_epg(key)
+            if set(full + part) - self._epg_urls_loaded:
                 QTimer.singleShot(0, self._reload_epg)
         return self.playlists[key][0]
 
@@ -1575,20 +1591,36 @@ class MainWindow(QMainWindow):
             self._select_category("melhor_iptv")
 
     # ================================================================ EPG
+    def _playlist_epg(self, key):
+        """Guias de uma lista aberta: (inteiros, só com os canais da lista).
+        Inteiros: o do cabeçalho #EXTM3U e o do serviço grátis. Filtrados (são grandes): o xmltv.php da
+        própria operadora (o get.php vem sem ele no cabeçalho) e o de cada país que a lista tem canais."""
+        chans, header = self.playlists.get(key, ([], {}))
+        full = header_epg_urls(header) + src.FAST_EPG.get(key, [])
+        account = src.custom_source(key, self.cfg["custom_sources"])
+        if not account or src.is_vod_key(key):
+            return full, []
+        part = [u for u in [xtream.xmltv_url(account["url"])] if u] + country_guides(chans)
+        return full, part
+
     def _epg_sources(self):
+        """(todos os guias, os que só guardam a programação dos canais das listas da operadora)."""
         if not self.cfg["epg_enabled"]:
-            return []
-        urls = list(self.cfg["epg_urls"])
-        for _, header in self.playlists.values():
-            urls += header_epg_urls(header)
-        for k in self.playlists:  # guia de cada serviço grátis aberto
-            urls += src.FAST_EPG.get(k, [])
-        return list(dict.fromkeys(urls))
+            return [], set()
+        full, part = list(self.cfg["epg_urls"]), []
+        for k in self.playlists:  # guia de cada lista aberta e de cada serviço grátis aberto
+            f, p = self._playlist_epg(k)
+            full += f
+            part += p
+        urls = list(dict.fromkeys(full + part))
+        return urls, set(part) - set(full)
 
     def _reload_epg(self, force=False):
-        urls = self._epg_sources()
+        urls, filtered = self._epg_sources()
         self._epg_urls_loaded = set(urls)
-        self.epg.load(urls, force)
+        chans = [c for k in self.playlists if src.custom_source(k, self.cfg["custom_sources"])
+                 for c in self.playlists[k][0]]
+        self.epg.load(urls, force, filtered, wanted(chans) if filtered else None)
 
     def _on_epg_updated(self):
         self._guide_known.clear()
@@ -1659,6 +1691,8 @@ class MainWindow(QMainWindow):
             self._set_rating(-1)
         elif href == "skipintro":
             self._skip_intro()
+        elif href == "lighter":
+            self._try_lighter_link()
 
     # ---- joinha depois do filme (👍/👎): ajusta as recomendações (recommend.py)
     def _ask_rating(self, item):
@@ -2303,6 +2337,7 @@ class MainWindow(QMainWindow):
         elif now - self.last_progress > STALL_TIMEOUT:
             if not self.retried:  # uma tentativa de reconexão antes de desistir
                 self.retried = True
+                self.speed.run("travou")   # a culpa é da internet ou do link?
                 self.health.stalled(self.current.url)
                 self._set_status("↻ Reconectando…", "warn")
                 self.player.stop()
@@ -3070,6 +3105,7 @@ class MainWindow(QMainWindow):
 
     def _stop_scheduled_recording(self, item):
         path = self.recorder.stop()
+        self._recording_done(path)
         self.rec_btn.setChecked(False)
         self.info_lbl.setText("")
         log.info("Gravação agendada terminou: %s (%s)", item["title"], path)
@@ -3204,6 +3240,57 @@ class MainWindow(QMainWindow):
             self._show_marquee(f"Canal {n} não existe nesta lista", timeout=2500)
             self._update_now_info()
 
+    # ================================================================ buscar pelo que foi falado
+    def _recording_done(self, path):
+        """Gravação terminou: a IA ouve para ela entrar na busca por fala."""
+        if path and self.cfg["fala_auto"]:
+            self.fala.add(path)
+
+    def open_fala(self):
+        if self._kids_block():
+            return
+        FalaDialog(self).exec()
+
+    def play_spoken(self, video, start):
+        """Da busca por fala: abre a gravação uns segundos antes do momento achado."""
+        name = os.path.splitext(os.path.basename(video))[0].replace("_", " ")
+        item = Channel(name=name, url=str(video), kind="movie")
+        self.play_ondemand(item, str(video), start=max(0.0, start - 3))
+        self.show_player()
+        self._info(f"🔎 Pulando para {self._fmt_clock(start)} — onde falaram o que você buscou.", 6)
+
+    # ================================================================ teste de internet
+    def _on_speed_result(self, res):
+        """Teste feito porque o canal travou: diz se a culpa é da internet e oferece um link mais leve."""
+        if res.get("reason") != "travou" or not self.current or self.vod or res.get("mbps") is None:
+            return
+        q = quality_of(self.current)
+        need, mbps = need_for(q), res["mbps"]
+        if mbps >= need:
+            self._info(f"📶 Sua internet está boa ({fmt_mbps(mbps)} Mb/s) — o travamento é do link do canal.", 8)
+            return
+        self._info(f"📶 Sua internet caiu para {fmt_mbps(mbps)} Mb/s — pouco para canal {q} (precisa uns "
+                   f"{need:.0f}). <a href='lighter' style='color:{T['accent']};text-decoration:none;"
+                   f"font-weight:700'>Tentar um link mais leve</a>", 25)
+
+    def _try_lighter_link(self):
+        """Troca para outro link do mesmo canal que caiba na velocidade medida (o melhor que couber)."""
+        ch = self.current
+        if not ch or self.vod:
+            return
+        if self.links.by_key is None:
+            self._set_status("↻ Procurando outro link deste canal…", "warn")
+            QApplication.processEvents()
+            self.links.build(self._link_files())
+        mbps = (self.speed.last or {}).get("mbps") or 0
+        alts = self.links.alternatives(ch, {self.stream[0]}, lambda u: self.status_of(u) == "dead")
+        if not alts:
+            return self._info("Não achei outro link deste canal nas suas listas.", 6)
+        fits = sorted((a for a in alts if need_for(quality_of(a)) <= mbps), key=lambda a: -need_for(quality_of(a)))
+        alt = fits[0] if fits else min(alts, key=lambda a: need_for(quality_of(a)))
+        self.play(ch, auto=True, force=True, stream=(alt.url, alt.opts))
+        self._info(f"↻ Trocando para um link {quality_of(alt)} deste canal…", 6)
+
     # ================================================================ foto e gravação
     def snapshot(self):
         if not self.current or not self.confirmed:
@@ -3220,6 +3307,7 @@ class MainWindow(QMainWindow):
         if self.recorder.active:
             ch, path = self.recorder.ch, self.recorder.stop()
             self.rec_btn.setChecked(False)
+            self._recording_done(path)
             if path:
                 self._info(f"Gravação de {ch.name} salva · <a href='{QUrl.fromLocalFile(str(path.parent)).toString()}'"
                            f" style='color:{T['accent']}'>abrir pasta</a>", 10)
@@ -3233,7 +3321,7 @@ class MainWindow(QMainWindow):
 
     def record_channel(self, ch):
         if self.recorder.active:
-            self.recorder.stop()
+            self._recording_done(self.recorder.stop())
         if self.current and ch.url == self.current.url and self.stream:
             ch = replace(ch, url=self.stream[0], opts=list(self.stream[1]))  # grava o link que está funcionando
         self.recorder.start(ch)
@@ -4282,10 +4370,13 @@ class MainWindow(QMainWindow):
     def _on_tvcast_status(self, text, color):
         if hasattr(self, "home"):
             QTimer.singleShot(0, self.home.update_now_btn)   # "Passando na TV" na barra lateral
+        from .blackout import keep_pc_awake
+        keep_pc_awake(bool(text) and color != "bad")   # se o PC dormir, o filme na TV para
         if not text:
             self.cfg.save()   # onde parou no filme da TV
             self.tv_btn.setChecked(False)
             self.video.set_message("")
+            self._show_tv_panel(False)
             self._tv_muted = False
             set_btn_icon(self.play_btn, "play")
             self._ts_buttons()
@@ -4295,12 +4386,34 @@ class MainWindow(QMainWindow):
             self._tv_pc_vol0 = self.vol.value()
         if color == "bad":
             self.tv_btn.setChecked(False)
-        self.video.set_message(text + ("\nPause, volte, avance e mude o volume por aqui mesmo. Escolha outro canal "
-                                       "para trocar na TV, ou aperte o botão da TV para parar.\n🌙 Apague a tela do "
-                                       "PC com Ctrl+Shift+B (qualquer tecla volta)" + (" · 😴 o PC dorme quando o "
-                                       "filme acabar" if self.cfg["sleep_after_tv"] else "") + "."
-                                       if color == "ok" else ""))
+        tips = ("Pause, volte, avance e mude o volume por aqui mesmo. Escolha outro canal para trocar na TV, ou "
+                "aperte o botão da TV para parar.  🌙 Apague a tela do PC com Ctrl+Shift+B (qualquer tecla volta)"
+                + (" · 😴 o PC dorme quando o filme acabar" if self.cfg["sleep_after_tv"] else "") + ".")
+        shown = color == "ok" and self._show_tv_panel(True, text, tips)
+        if not shown:
+            self._show_tv_panel(False)
+            self.video.set_message(text + ("\n" + tips if color == "ok" else ""))
         self._info(text, 8)
+
+    def _show_tv_panel(self, on, status="", tips=""):
+        """Passando na TV: no lugar da tela preta do vídeo, capa, nome, sinopse e sugestões do que está na TV."""
+        ch = getattr(self.tvcast, "channel", None)
+        if on and (ch is None or not hasattr(self, "home")):
+            on = False
+        if on:
+            try:
+                if self.tv_panel is None:
+                    from .tvpanel import TvInfoPanel
+                    self.tv_panel = TvInfoPanel(self)
+                    self._player_lay.insertWidget(self._player_lay.indexOf(self.video) + 1, self.tv_panel, 1)
+                self.tv_panel.show_for(ch, status, tips)
+            except Exception as exc:  # noqa: BLE001 — se o painel falhar, fica a mensagem de sempre
+                print("painel da TV:", exc)
+                on = False
+        if self.tv_panel is not None:
+            self.tv_panel.setVisible(on)
+        self.video.setVisible(not on)
+        return on
 
     # --- legenda em português para filme do PC (funciona também passando na TV)
     _subjob = None
@@ -4367,6 +4480,7 @@ class MainWindow(QMainWindow):
         self.subs_timer.stop()
         self._stop_caption_worker(wait=True)
         self.subs.close()
+        self.fala.stop()
         if self.recorder.active:
             self.recorder.stop()
         if self.mosaic:

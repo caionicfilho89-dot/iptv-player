@@ -192,6 +192,10 @@ class Relay:
 
             def _send_srt(self, src, body=True):
                 data = open(src["srt"], "rb").read()
+                # a Samsung para o vídeo (ERROR_OCCURRED) na hora da 1ª fala quando a legenda começa com o
+                # BOM do UTF-8, que as legendas geradas pelo Pudim têm: manda sem ele
+                if data.startswith(b"\xef\xbb\xbf"):
+                    data = data[3:]
                 self.send_response(200)
                 self.send_header("Content-Type", "text/srt; charset=utf-8")
                 self.send_header("Content-Length", str(len(data)))

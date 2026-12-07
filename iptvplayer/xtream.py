@@ -70,6 +70,22 @@ _LIVE_RE = re.compile(r"(/(?:live|movie|series|timeshift)/)[^/]+/[^/]+/")
 _QUERY_RE = re.compile(r"(username|password)=[^&]*")
 
 
+def xmltv_url(url):
+    """Guia de programação da própria operadora (xmltv.php) a partir do link da conta: serve para o
+    get.php (lista M3U pronta, que vem sem o guia no cabeçalho) e para o player_api.php. "" se não der."""
+    try:
+        p = urllib.parse.urlsplit(url.strip())
+    except ValueError:
+        return ""
+    if not p.path.endswith(("/get.php", API)):
+        return ""
+    q = urllib.parse.parse_qs(p.query)
+    if "username" not in q or "password" not in q:
+        return ""
+    query = urllib.parse.urlencode({"username": q["username"][0], "password": q["password"][0]})
+    return f"{normalize_server(url)}/xmltv.php?{query}"
+
+
 def redact(url):
     """Tira usuário e senha do link antes de gravar no registro."""
     url = _LIVE_RE.sub(lambda m: m.group(1) + "***/***/", url)

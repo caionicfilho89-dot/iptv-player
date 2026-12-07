@@ -24,6 +24,8 @@ from .theme import T, icon, icon_pixmap
 from .widgets import make_btn, set_btn_icon
 from .sportsview import SportsView
 from .banner import TodayBanner
+from .weather import WeatherChip
+from .pcstatus import PcChip
 
 ROW_MAX = 30          # cartões por fileira (o resto fica no "Ver tudo")
 QUALITY_RE = re.compile(r"\b(4k|uhd|fhd|hd|sd|leg|legendado|dublado|dual audio|\[l\])\b")
@@ -1595,6 +1597,10 @@ class BrowsePage(QWidget):
                                 kind="tool", icon_size=18)
         bl.addWidget(self.mic_btn)
         bl.addStretch(0)
+        self.weather = WeatherChip(win)   # previsão do tempo (clique: trocar cidade)
+        bl.addWidget(self.weather)
+        self.pc = PcChip(win)             # estado do PC (processador, memória, placa de vídeo)
+        bl.addWidget(self.pc)
         self.status = QLabel("", objectName="muted")
         bl.addWidget(self.status)
         self.offline_lbl = QPushButton("  Sem internet — ver o que está baixado", objectName="offlineBadge")
