@@ -19,34 +19,54 @@ PORT = 8765
 
 
 def _rank(ip):
-    """Prefere o endereço típico de rede de casa; VPNs costumam usar 10.x e ficam por último."""
+    """Prefere o endereço típico de rede de casa; VPNs costumam usar 10.x e ficam por último.
+    Placas virtuais (VMware, VirtualBox, Hyper-V) costumam ser o .1 da própria sub-rede: vão depois."""
     a, b = (int(x) for x in ip.split(".")[:2])
     if a == 192 and b == 168:
-        return 0
-    if a == 172 and 16 <= b <= 31:
-        return 1
-    if a == 10:
-        return 2
-    return 3
+        r = 0
+    elif a == 172 and 16 <= b <= 31:
+        r = 1
+    elif a == 10:
+        r = 2
+    else:
+        r = 3
+    return (r, ip.endswith(".1"), ip)   # o próprio ip desempata: a escolha não muda a cada abertura
 
 
-def lan_ip():
-    """IP deste PC na rede de casa (o celular acessa por ele)."""
+def _default_route_ip():
+    """IP da placa por onde o PC sai para a internet (a do roteador de casa, não a do VMware)."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("8.8.8.8", 80))  # não envia nada: só escolhe a placa de rede da saída padrão
+        return s.getsockname()[0]
+    except OSError:
+        return ""
+    finally:
+        s.close()
+
+
+def lan_ips():
+    """IPs deste PC na rede, do mais provável (o que o celular alcança) ao menos provável."""
     ips = set()
     try:
         ips.update(socket.gethostbyname_ex(socket.gethostname())[2])
     except OSError:
         pass
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        s.connect(("10.255.255.255", 1))  # não envia nada: só escolhe a placa de rede da saída padrão
-        ips.add(s.getsockname()[0])
-    except OSError:
-        pass
-    finally:
-        s.close()
-    ips = [ip for ip in ips if not ip.startswith(("127.", "169.254."))]
-    return min(ips, key=_rank) if ips else "127.0.0.1"
+    main = _default_route_ip()
+    if main:
+        ips.add(main)
+    ips = sorted((ip for ip in ips if not ip.startswith(("127.", "169.254."))), key=_rank)
+    # A placa da saída padrão é a da rede de casa, a não ser que seja uma VPN (10.x): aí vale a ordem acima.
+    if main in ips and _rank(main)[0] < 2:
+        ips.remove(main)
+        ips.insert(0, main)
+    return ips
+
+
+def lan_ip():
+    """IP deste PC na rede de casa (o celular acessa por ele)."""
+    ips = lan_ips()
+    return ips[0] if ips else "127.0.0.1"
 
 
 def qr_pixmap(text, size=240):
@@ -80,8 +100,12 @@ class RemoteServer(QObject):
     def running(self):
         return self.server is not None
 
-    def url(self):
-        return f"http://{lan_ip()}:{PORT}/?k={self.key}"
+    def url(self, ip=None):
+        return f"http://{ip or lan_ip()}:{PORT}/?k={self.key}"
+
+    def other_urls(self):
+        """Endereços reserva, caso o celular não abra o do QR (outra placa de rede)."""
+        return [self.url(ip) for ip in lan_ips()[1:]]
 
     def start(self):
         if self.server:

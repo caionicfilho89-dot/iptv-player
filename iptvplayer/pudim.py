@@ -137,14 +137,28 @@ class PudimWindow(MainWindow):
         length = max(0, self.player.get_length() / 1000) or getattr(self, "_good_len", 0)
         if pos < 5 and not final:
             return
+        # visto = chegou nos créditos (últimos 2 min e mais de 90%), não só quando o vídeo acaba certinho:
+        # fechar nos créditos, pular para o próximo ou o servidor cortar no fim também contam
+        done = bool(final) or (length > 0 and pos > length - 120 and pos / length > 0.9)
+        resume = self.cfg["resume"]
+        was = resume.get(self.current.url)
+        newly = done and not (was and was[0] == -1)
         self._bookmarks[_bookmark_key(self.current)] = {"name": self.current.name, "position": pos, "length": length,
-                                                        "saved": time.time(), "finished": bool(final)}
-        self.cfg["resume"][self.current.url] = [-1 if final else pos, length, time.time()]
+                                                        "saved": time.time(), "finished": done}
+        if done or not (was and was[0] == -1):   # já visto continua visto, mesmo revendo um pedaço
+            resume[self.current.url] = [-1 if done else pos, length, time.time()]
+        _mw.trim_resume(resume)
         self._last_checkpoint = now
         self._write_bookmarks()
-        if now - getattr(self, "_last_cfg_save", 0) > 60:   # sobrevive a queda de energia / fechar à força
+        if newly or now - getattr(self, "_last_cfg_save", 0) > 60:   # sobrevive a queda de energia
             self._last_cfg_save = now
             self.cfg.save()
+
+    def _forget_bookmarks(self, items):
+        """Desmarcou como visto: esquece também o ponto salvo (volta a começar do início)."""
+        for ch in items:
+            self._bookmarks.pop(_bookmark_key(ch), None)
+        self._write_bookmarks()
 
     def resume_of(self, ch):
         rec = self._bookmarks.get(_bookmark_key(ch))
@@ -169,11 +183,13 @@ class PudimWindow(MainWindow):
     def resume_start(self, item):
         saved = self._bookmarks.get(_bookmark_key(item), {})
         if saved.get("finished"):
-            return 0.0
+            return float(self.intro_skip(item.url))
         return max(0.0, float(saved.get("position") or 0)) or self._resume_pos(item.url)
 
     # --- tocar
     def play(self, ch, *args, **kwargs):
+        if ch is not None and self.open_web(ch, ch.url):
+            return
         if _recorded(ch) and ch.kind != "series":
             stream = kwargs.get("stream")
             url = stream[0] if isinstance(stream, (tuple, list)) and stream else ch.url
@@ -188,6 +204,8 @@ class PudimWindow(MainWindow):
         return super().play(ch, *args, **kwargs)
 
     def play_ondemand(self, item, url, info="", start=None, live=None, playlist=None):
+        if self.open_web(item, url):
+            return
         self._edge_pending = None
         self._checkpoint(force=True)
         self._last_failed = None

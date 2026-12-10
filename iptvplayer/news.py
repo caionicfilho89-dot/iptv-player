@@ -23,6 +23,7 @@ FEEDS = {
 CACHE_FILE = CACHE / "noticias.json"
 EVERY_MS = 30 * 60 * 1000
 KEEP = 20
+SOCIAL = {"instagram", "facebook", "tiktok", "x", "x.com", "twitter", "youtube", "threads", "kwai", "linkedin"}
 
 
 def parse_rss(raw):
@@ -33,7 +34,7 @@ def parse_rss(raw):
         source = (it.findtext("source") or "").strip()
         if source and title.endswith(" - " + source):
             title = title[:-len(source) - 3].rstrip()   # "Manchete - G1" -> "Manchete"
-        if not title or title.lower() in seen:
+        if not title or title.lower() in seen or source.lower() in SOCIAL:   # post de rede social não é notícia
             continue
         seen.add(title.lower())
         try:

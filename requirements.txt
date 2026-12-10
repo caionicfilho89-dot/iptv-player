@@ -11,3 +11,7 @@ piper-tts>=1.3
 segno>=1.5
 # mandar o canal para a TV Samsung (controle pela rede)
 websocket-client>=1.6
+# downloads (timeshift, listas)
+requests>=2.31
+# lives do YouTube
+yt-dlp

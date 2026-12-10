@@ -22,6 +22,18 @@ def use_windows_tls():
     log.warning("HTTPS: Schannel indisponível, usando %s", QSslSocket.activeBackend())
 
 
+def relaunch():
+    """Abre uma cópia nova do programa (botão Reiniciar), com os mesmos argumentos."""
+    import subprocess
+    from .paths import BASE, FROZEN
+    args = [sys.executable] + (sys.argv[1:] if FROZEN else [os.path.abspath(sys.argv[0])] + sys.argv[1:])
+    flags = 0x00000008 | 0x00000200 if sys.platform == "win32" else 0  # DETACHED_PROCESS | NEW_PROCESS_GROUP
+    try:
+        subprocess.Popen(args, cwd=str(BASE), creationflags=flags, close_fds=True)
+    except OSError:
+        log.exception("Não consegui reabrir o programa")
+
+
 def main():
     if sys.platform == "win32":
         import ctypes
@@ -34,6 +46,9 @@ def main():
     use_windows_tls()
     app.setStyle("Fusion")
     cfg = Config()
+    from . import sources as _src
+    if _src.drop_absorbed(cfg["custom_sources"]):
+        cfg.save()  # listas levadas para dentro da principal saem do menu
     if cfg["only_my_lists"]:
         from . import sources
         sources.only_my_lists()
@@ -48,6 +63,8 @@ def main():
     w.showMaximized() if w.start_maximized else w.show()
     code = app.exec()
     log.info("Programa fechado")
+    if getattr(w, "restart_requested", False):
+        relaunch()
     # tudo já foi salvo no closeEvent. Sair direto evita a finalização do Python com downloads em andamento
     # (listas, guia): uma tarefa no meio de uma conexão HTTPS derrubava o programa ao fechar.
     logging.shutdown()

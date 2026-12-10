@@ -1,6 +1,7 @@
 """Janela principal do IPTV Player."""
 import json
 import math
+import os
 import random
 import re
 import threading
@@ -11,7 +12,7 @@ from dataclasses import replace
 from html import escape as html_escape
 from pathlib import Path
 
-from PyQt6.QtCore import QByteArray, QEvent, QPoint, QRect, QSize, Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import QByteArray, QEvent, QFileSystemWatcher, QPoint, QRect, QSize, Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import (QColor, QCursor, QDesktopServices, QFont, QGuiApplication, QImage, QKeySequence, QPixmap,
                          QShortcut)
 from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkReply
@@ -27,7 +28,9 @@ from . import catchup
 from . import sources as src
 from . import xtream
 from . import youtube
+from . import weblinks
 from . import catalog as cat
+from .arrivals import Arrivals
 from . import sports
 from . import recap
 from .recommend import Recommender
@@ -38,7 +41,9 @@ from .config import DEAD_TTL, Config
 from .discovery import MAX_ALT_TRIES, ExploredSet, LinkIndex, NewChannels, ScanProgress, list_urls
 from .discovery import _norm_name as norm_channel_name
 from .dialogs import AddListDialog, GuideDialog, KidsDialog, SeriesDialog, SettingsDialog, pin_hash
-from .epg import EpgManager
+from .epg import EpgManager, country_guides, wanted
+from .fala import FalaDialog, FalaIndexer
+from .netspeed import SpeedTester, fmt_mbps, need_for, quality_of
 from .epggrid import EpgGridDialog
 from .health import Health
 from .browse import BrowsePage
@@ -80,6 +85,7 @@ TV_VOLUME_SCALE = 0.4        # cada ponto do volume do PC mexe 0,4 no da TV (100
 TV_VOLUME_MAX = 60
 TV_SLEEP_SECONDS = 60        # "dormir quando o filme acabar": tempo para cancelar antes de o PC dormir
 VOD_REFRESH = 3 * 86400      # filmes e séries de uma conta Xtream são baixados de novo depois de 3 dias
+ARRIVED_REFRESH = 86400      # em "Chegaram agora" o catálogo de filmes e séries é conferido 1× por dia
 MAX_CONSECUTIVE_FAILS = 25   # evita loop infinito pulando canais
 LIST_MAX_AGE = 86400          # atualização automática das listas (1× por dia)
 UPDATE_CHECK_EVERY = 12 * 3600
@@ -105,12 +111,25 @@ def hm(ts):
     return time.strftime("%H:%M", time.localtime(ts))
 
 
+RESUME_MAX = 400
+# séries que já começam depois da abertura (segundos); muda pelo menu do episódio (botão direito)
+SKIP_INTRO_DEFAULTS = {"uma familia da pesada": 35, "familia da pesada": 35, "family guy": 35}             # filmes/episódios começados guardados (os já assistidos nunca são esquecidos)
+
+
+def trim_resume(resume):
+    """Esquece os começados mais antigos; os marcados como assistidos (-1) ficam para sempre."""
+    started = [k for k, v in resume.items() if not v or v[0] != -1]
+    for k in sorted(started, key=lambda k: resume[k][2] if resume[k] else 0)[:max(0, len(started) - RESUME_MAX)]:
+        resume.pop(k)
+
+
 def version_tuple(s):
     return tuple(int(x) for x in re.findall(r"\d+", s or "")[:3]) or (0,)
 
 
 class MainWindow(QMainWindow):
     _library_built = pyqtSignal(object)  # biblioteca da tela Início montada numa tarefa
+    _arrivals_ready = pyqtSignal()       # datas do "Chegaram agora" baixadas (numa tarefa)
     _missed_ready = pyqtSignal(str)      # resumo do "O que eu perdi?" pronto (feito numa tarefa)
 
     def __init__(self, cfg=None):
@@ -175,6 +194,7 @@ class MainWindow(QMainWindow):
         self._banner_tag = ""
         self.links = LinkIndex()     # outros links do mesmo canal, para quando um cair
         self.newch = NewChannels()   # canais que chegaram nas últimas atualizações
+        self._arrived_fetched = set()  # catálogos de filmes/séries já baixados nesta sessão p/ "Chegaram agora"
         self.explored = ExploredSet()
         self.stream = None           # (url, opções) realmente tocando; pode ser um link alternativo
         self.yt = youtube.Resolver(self)  # lives do YouTube: o yt-dlp acha o vídeo, o VLC toca
@@ -205,6 +225,8 @@ class MainWindow(QMainWindow):
             self.goals.start()
         self._lib_building = False
         self._library_built.connect(self._on_library_built)
+        self.arrivals = Arrivals()
+        self._arrivals_ready.connect(lambda: self.home.refresh_arrivals())
         self._guide_known = {}       # url -> o canal tem programação no guia (sobe nas fileiras)
 
         self.instance = vlc.Instance(["--no-video-title-show", "--network-caching=1500", "--quiet",
@@ -212,6 +234,12 @@ class MainWindow(QMainWindow):
         self.player = self.instance.media_player_new()
         self._trailer = None     # janela do trailer (criada quando pedem a primeira vez)
         self.recorder = Recorder(self.instance)
+        # busca pelo que foi falado (fala.py): a IA ouve as gravações; espera quando a legenda/dublagem usa a IA
+        self.fala = FalaIndexer(self.cfg, busy=lambda: bool(self.captions or self.dubber or
+                                                            (self._subjob and self._subjob.running)), parent=self)
+        # teste de internet (netspeed.py): sozinho só com nada tocando; também quando um canal trava
+        self.speed = SpeedTester(is_playing=lambda: bool(self.player.is_playing() or self.tvcast.active
+                                                         or self.recorder.active), parent=self)
         self.tvcast = TvCast(self.cfg, self)    # "Mandar pra TV": o canal passa na TV Samsung pela rede de casa
         self.tvcast.status.connect(self._on_tvcast_status)
         self.tvcast.progress.connect(self._on_tvcast_progress)
@@ -275,6 +303,7 @@ class MainWindow(QMainWindow):
         self._select_category(self.cfg["last_category"])
         self.go_home()
         QTimer.singleShot(200, self._rebuild_library)
+        self._watch_mylist()
         QTimer.singleShot(1500, lambda: self._reload_epg())
         QTimer.singleShot(4000, self._auto_update_lists)
         self.list_timer = QTimer(self, interval=3600 * 1000, timeout=self._auto_update_lists)
@@ -312,7 +341,8 @@ class MainWindow(QMainWindow):
                                  ("phone", "Controle pelo celular", self.open_remote),
                                  ("plus", "Adicionar lista", self.add_list),
                                  ("refresh", "Atualizar canais", lambda: self.update_lists()),
-                                 ("settings", "Configurações", self.open_settings)):
+                                 ("settings", "Configurações", self.open_settings),
+                                 ("power", "Reiniciar o Pudim (F5)", self.restart_app)):
             b = make_btn(name, "", slot, kind="flat", text="  " + text, icon_color="muted", icon_size=17)
             self._side_btns.append((b, text))
             wrap = QHBoxLayout()
@@ -387,6 +417,8 @@ class MainWindow(QMainWindow):
         self.video = VideoFrame()
         self.video.doubleClicked.connect(self.toggle_fullscreen)
         rl.addWidget(self.video, 1)
+        self._player_lay = rl        # o painel "Passando na TV" entra aqui, no lugar do vídeo
+        self.tv_panel = None
         self.zap_bar = QProgressBar(textVisible=False)
         self.zap_bar.setVisible(False)
         rl.addWidget(self.zap_bar)
@@ -616,6 +648,8 @@ class MainWindow(QMainWindow):
 
     # ================================================================ tela Início (estilo Netflix)
     def _build_home_bar(self):
+        self.home.pc.attach_speed(self.speed)
+        self.speed.result.connect(self._on_speed_result)
         bar = self.home.extra_bar
         self.side_lbl.setMaximumWidth(280)
         bar.addWidget(self.side_lbl)
@@ -640,10 +674,12 @@ class MainWindow(QMainWindow):
         m.addAction(icon("plus", "text", 16), "Adicionar lista ou conta…", self.add_list)
         m.addAction(icon("phone", "text", 16), "Controle pelo celular", self.open_remote)
         m.addAction(icon("trophy", "text", 16), "Retrospectiva", self.open_stats)
+        m.addAction(icon("search", "text", 16), "Buscar pelo que foi falado   Ctrl+Shift+F", self.open_fala)
         m.addAction(icon("smile", "text", 16), "Sair do modo infantil" if self.cfg["kids"] else "Modo infantil",
                     self.toggle_kids)
         m.addSeparator()
         m.addAction(icon("settings", "text", 16), "Configurações", self.open_settings)
+        m.addAction(icon("power", "text", 16), "Reiniciar o Pudim (F5)", self.restart_app)
         m.exec(self.home_menu_btn.mapToGlobal(QPoint(0, self.home_menu_btn.height() + 4)))
 
     def _sources_menu(self):
@@ -688,6 +724,8 @@ class MainWindow(QMainWindow):
         m.addAction(icon("star", "text", 16), "Favoritos", lambda: self.open_category(src.FAV_KEY))
         m.addAction(icon("clock", "text", 16), "Recentes", lambda: self.open_category(src.RECENT_KEY))
         m.addAction(icon("sparkle", "text", 16), "Novos", lambda: self.open_category(src.NEW_KEY))
+        if src.vod_keys(self.cfg["custom_sources"]):
+            m.addAction(icon("film", "text", 16), "Chegaram agora", lambda: self.open_category(src.ARRIVED_KEY))
         m.exec(self.home_menu_btn.mapToGlobal(QPoint(0, self.home_menu_btn.height() + 4)))
 
     def _more_menu(self):
@@ -724,7 +762,13 @@ class MainWindow(QMainWindow):
         a.setChecked(self.skip_cb.isChecked())
         m.addSeparator()
         act(m, self.tv_btn, "Mandar pra TV   Ctrl+Shift+T", "tv")
+        local = self._local_video()
+        a = m.addAction(icon("chat", "text", 16), "Gerar legenda em português (filme do PC)", self.generate_subtitles)
+        a.setEnabled(bool(local) and not (self._subjob and self._subjob.running))
+        if local and os.path.isfile(os.path.splitext(local)[0] + ".srt"):
+            a.setText("Gerar a legenda em português de novo (já tem uma)")
         m.addAction(icon("chat", "text", 16), "Pudinho, o assistente   Ctrl+J", self.toggle_chat)
+        m.addAction(icon("search", "text", 16), "Buscar pelo que foi falado   Ctrl+Shift+F", self.open_fala)
         m.addAction(icon("moon", "text", 16), "Apagar a tela do PC   Ctrl+Shift+B", lambda: self.blackout.start())
         a = m.addAction(icon("timer", "text", 16), "Dormir quando o filme na TV acabar")
         a.setCheckable(True)
@@ -794,6 +838,8 @@ class MainWindow(QMainWindow):
                     out += parse_m3u(path)[0]
                 except OSError:
                     pass
+            if key == src.main_key(custom):   # a minha_lista entra junto com a principal
+                out += self._extra_channels()
         return out
 
     def _open_channels(self):
@@ -837,6 +883,8 @@ class MainWindow(QMainWindow):
             self.scan_btn.hide()   # testar centenas de milhares de links de uma conta pode bloqueá-la
             self.meta.start(catalog.channels)
         self.home.set_catalog(self.catalog)
+        if catalog is not None and self.arrivals.due():
+            self.arrivals.refresh([s["url"] for s in self.cfg["custom_sources"]], self._arrivals_ready.emit)
         if catalog is not None:
             QTimer.singleShot(20000, self._daily_tip)
             # depois de abrir tudo: calcula (só as novas) as sinopses para a busca pelo sentido
@@ -974,6 +1022,7 @@ class MainWindow(QMainWindow):
         sc("Ctrl+Shift+G", self.open_grid)
         sc("Ctrl+S", self.snapshot)
         sc("Ctrl+R", lambda: self.rec_btn.click())
+        sc("F5", self.restart_app)
         sc("Ctrl+P", self.enter_pip)
         sc("Ctrl+L", self._toggle_view_mode)
         sc("Ctrl+T", self.cc_btn.toggle)
@@ -991,6 +1040,7 @@ class MainWindow(QMainWindow):
         sc("Ctrl+B", self.last_channel)
         sc("Ctrl+Shift+S", self.surprise)
         sc("Ctrl+Shift+H", self.open_stats)
+        sc("Ctrl+Shift+F", self.open_fala)
 
     def _focus_search(self):
         box = self.home.search if self.stack.currentWidget() is self.home else self.search
@@ -1069,6 +1119,8 @@ class MainWindow(QMainWindow):
             add(src.FAV_KEY, "Favoritos", "star")
             add(src.RECENT_KEY, "Recentes", "clock")
             add(src.NEW_KEY, f"Novos ({len(self.newch)})" if len(self.newch) else "Novos", "sparkle")
+            if src.vod_keys(self.cfg["custom_sources"]):
+                add(src.ARRIVED_KEY, "Chegaram agora", "film")
             entries = src.builtin_entries()
             emap = {k: (k, label, ic) for k, label, ic in entries}
             shown = set()
@@ -1151,6 +1203,8 @@ class MainWindow(QMainWindow):
             return [Channel.from_dict(f) for f in self.cfg["recents"]]
         if key == src.NEW_KEY:
             return self.newch.channels()
+        if key == src.ARRIVED_KEY:
+            return self._arrived_channels()
         if key not in self.playlists:
             path = src.file_for(key, self.cfg["custom_sources"])
             if path is None:
@@ -1162,11 +1216,85 @@ class MainWindow(QMainWindow):
                 self.playlists[key] = parse_m3u(path)
             except OSError:
                 self.playlists[key] = ([], {})
+            if key == src.main_key(self.cfg["custom_sources"]):
+                self.playlists[key][0].extend(self._extra_channels())
             if src.is_vod_key(key) and time.time() - path.stat().st_mtime > VOD_REFRESH:
                 QTimer.singleShot(0, lambda: self.update_lists([key]))  # mostra a cópia antiga enquanto baixa
-            if set(header_epg_urls(self.playlists[key][1]) + src.FAST_EPG.get(key, [])) - self._epg_urls_loaded:
+            full, part = self._playlist_epg(key)
+            if set(full + part) - self._epg_urls_loaded:
                 QTimer.singleShot(0, self._reload_epg)
         return self.playlists[key][0]
+
+    def _watch_mylist(self):
+        """Filme novo na pasta minha_lista (download que terminou): aparece no Pudim sem reiniciar."""
+        src.EXTRAS_DIR.mkdir(exist_ok=True)
+        self._mylist_watch = QFileSystemWatcher(self)
+        self._mylist_timer = QTimer(self, singleShot=True, interval=2000, timeout=self._mylist_changed)
+        self._mylist_watch.directoryChanged.connect(lambda _p: self._mylist_timer.start())
+        self._mylist_watch.fileChanged.connect(lambda _p: self._mylist_timer.start())
+        self._mylist_watch.addPath(str(src.EXTRAS_DIR))
+        self._mylist_files()
+
+    def _mylist_files(self):
+        watched = set(self._mylist_watch.files())
+        for f in src.extras_files():
+            if str(f) not in watched:
+                self._mylist_watch.addPath(str(f))
+
+    def _mylist_changed(self):
+        self._mylist_files()   # arquivo regravado sai do watcher: põe de novo
+        key = src.main_key(self.cfg["custom_sources"])
+        if not key:
+            return
+        before = len(getattr(self, "_extra_urls", ()) or ())
+        self.playlists.pop(key, None)
+        if self.category == key:
+            self._select_category(key, from_nav=None)
+        self._rebuild_library()
+        now = len({c.url for c in self._extra_channels()})
+        log.info("minha_lista mudou: %d -> %d itens", before, now)
+        if now > before:
+            self._info("📥 <b>Filme novo na sua lista!</b> Está em Filmes › Meus filmes.", 10)
+
+    def _extra_channels(self):
+        """Filmes e séries das listas da pasta minha_lista, que entram dentro da lista principal."""
+        out = []
+        for f in src.extras_files():
+            try:
+                out += parse_m3u(f)[0]
+            except OSError:
+                log.warning("Não consegui ler %s", f.name)
+        self._extra_urls = {c.url for c in out}
+        return out
+
+    def _arrived_channels(self):
+        """Filmes e séries que entraram nas contas Xtream nos últimos dias, os mais novos primeiro."""
+        custom = self.cfg["custom_sources"]
+        now = time.time()
+        cutoff = now - src.ARRIVED_DAYS * 86400
+        items, stale = [], []
+        for key in src.vod_keys(custom):
+            path = src.file_for(key, custom)
+            if path is None:
+                stale.append(key)
+                continue
+            if key not in self.playlists:
+                try:
+                    self.playlists[key] = parse_m3u(path)
+                except OSError:
+                    self.playlists[key] = ([], {})
+            chans = self.playlists[key][0]
+            # cópia antiga, ou baixada antes do Pudim guardar a data (uma vez por sessão, p/ não repetir sem fim)
+            no_dates = bool(chans) and not any(c.added for c in chans)
+            if now - path.stat().st_mtime > ARRIVED_REFRESH or (no_dates and key not in self._arrived_fetched):
+                stale.append(key)
+            label = "Filmes" if key.endswith("/filmes") else "Séries"
+            items += [replace(c, group=label) for c in chans if c.added >= cutoff]
+        if stale and not self.downloader.running:
+            self._arrived_fetched.update(stale)
+            QTimer.singleShot(0, lambda: self.update_lists(stale))
+        items.sort(key=lambda c: -c.added)
+        return items
 
     def _select_category(self, key, from_nav=False):
         if self.cfg["kids"] and key not in self.cfg["kids_cats"] and key != THEME_PREFIX + "infantil":
@@ -1182,7 +1310,7 @@ class MainWindow(QMainWindow):
         self.catalog_path = None
         # conta Xtream: testar milhares de links de uma conta paga pode bloqueá-la
         account = src.custom_source(key, self.cfg["custom_sources"])
-        paid = bool(account and xtream.is_api_url(account["url"]))
+        paid = bool(account and xtream.is_api_url(account["url"])) or key == src.ARRIVED_KEY
         if paid and self.scanner.running:
             self.scanner.stop()
         self.scan_btn.setEnabled(not paid)
@@ -1229,7 +1357,9 @@ class MainWindow(QMainWindow):
                         and (not grp or c.group == grp)
                         and not (hide and self.status_of(c.url) == "dead")]
         mode = self.cfg["sort_mode"]
-        if mode == "brasil":
+        if self.category == src.ARRIVED_KEY and mode != "name":
+            pass  # "Chegaram agora" fica na ordem de chegada (mais novos primeiro)
+        elif mode == "brasil":
             # ordenação estável: canais do Brasil sobem para o topo, o resto mantém a ordem original
             self.visible.sort(key=lambda c: not is_brazilian(c))
         elif mode == "stable":
@@ -1286,6 +1416,9 @@ class MainWindow(QMainWindow):
             txt = "Sem favoritos ainda — use a estrela ★"
         if not self.all_channels and self.category == src.NEW_KEY:
             txt = "Nenhum canal novo nos últimos 3 dias"
+        if not self.all_channels and self.category == src.ARRIVED_KEY:
+            txt = ("Conferindo o catálogo da sua conta…" if self.downloader.running
+                   else f"Nenhum filme ou série novo nos últimos {src.ARRIVED_DAYS} dias")
         self.count_lbl.setText(txt)
 
     def _select_current_in_view(self):
@@ -1379,8 +1512,8 @@ class MainWindow(QMainWindow):
             except OSError:
                 pass
         self.playlists.pop(key, None)
-        if key == self.category:
-            self._select_category(key, from_nav=None)
+        if key == self.category or (src.is_vod_key(key) and self.category == src.ARRIVED_KEY):
+            self._select_category(self.category, from_nav=None)
             if key in src.FAST_KEYS and not self.scanner.running:
                 self._toggle_scan()  # lista nova de serviço grátis: descobre logo o que está no ar
         if key not in {k for k, *_ in src.builtin_entries()} and not key.startswith(src.CUSTOM_PREFIX):
@@ -1458,20 +1591,36 @@ class MainWindow(QMainWindow):
             self._select_category("melhor_iptv")
 
     # ================================================================ EPG
+    def _playlist_epg(self, key):
+        """Guias de uma lista aberta: (inteiros, só com os canais da lista).
+        Inteiros: o do cabeçalho #EXTM3U e o do serviço grátis. Filtrados (são grandes): o xmltv.php da
+        própria operadora (o get.php vem sem ele no cabeçalho) e o de cada país que a lista tem canais."""
+        chans, header = self.playlists.get(key, ([], {}))
+        full = header_epg_urls(header) + src.FAST_EPG.get(key, [])
+        account = src.custom_source(key, self.cfg["custom_sources"])
+        if not account or src.is_vod_key(key):
+            return full, []
+        part = [u for u in [xtream.xmltv_url(account["url"])] if u] + country_guides(chans)
+        return full, part
+
     def _epg_sources(self):
+        """(todos os guias, os que só guardam a programação dos canais das listas da operadora)."""
         if not self.cfg["epg_enabled"]:
-            return []
-        urls = list(self.cfg["epg_urls"])
-        for _, header in self.playlists.values():
-            urls += header_epg_urls(header)
-        for k in self.playlists:  # guia de cada serviço grátis aberto
-            urls += src.FAST_EPG.get(k, [])
-        return list(dict.fromkeys(urls))
+            return [], set()
+        full, part = list(self.cfg["epg_urls"]), []
+        for k in self.playlists:  # guia de cada lista aberta e de cada serviço grátis aberto
+            f, p = self._playlist_epg(k)
+            full += f
+            part += p
+        urls = list(dict.fromkeys(full + part))
+        return urls, set(part) - set(full)
 
     def _reload_epg(self, force=False):
-        urls = self._epg_sources()
+        urls, filtered = self._epg_sources()
         self._epg_urls_loaded = set(urls)
-        self.epg.load(urls, force)
+        chans = [c for k in self.playlists if src.custom_source(k, self.cfg["custom_sources"])
+                 for c in self.playlists[k][0]]
+        self.epg.load(urls, force, filtered, wanted(chans) if filtered else None)
 
     def _on_epg_updated(self):
         self._guide_known.clear()
@@ -1542,6 +1691,8 @@ class MainWindow(QMainWindow):
             self._set_rating(-1)
         elif href == "skipintro":
             self._skip_intro()
+        elif href == "lighter":
+            self._try_lighter_link()
 
     # ---- joinha depois do filme (👍/👎): ajusta as recomendações (recommend.py)
     def _ask_rating(self, item):
@@ -1591,9 +1742,20 @@ class MainWindow(QMainWindow):
             self._info(f"Vou lembrar de pular a abertura dessa série (⏭ {self._fmt_clock(int(target))}).", 5)
 
     # ================================================================ reprodução
+    def open_web(self, ch, url):
+        """Item que é página de site (Apple TV, Prime Video…): abre no navegador. True se abriu."""
+        if not weblinks.is_web_page(url):
+            return False
+        log.info("Abrindo no navegador: %s — %s", getattr(ch, "name", ""), url)
+        QDesktopServices.openUrl(QUrl(url))
+        self._info(f"🌐 “{getattr(ch, 'name', '')}” abre no site — abri no navegador.", 5)
+        return True
+
     def play(self, ch, auto=False, force=False, stream=None):
         """stream = (url, opções) de um link alternativo; sem ele usa o link da lista (ou o que já substituiu)."""
         if ch is None:
+            return
+        if self.open_web(ch, ch.url):
             return
         self._close_trailer()
         if ch.kind == "series":
@@ -1660,6 +1822,8 @@ class MainWindow(QMainWindow):
         """Toca algo com começo e fim: filme, episódio ou programa que já passou (catch-up).
         item: o que aparece como tocando (item.url é a chave para continuar de onde parou);
         live: canal ao vivo do botão "ao vivo"; playlist: próximos episódios [(item, info)]."""
+        if self.open_web(item, url):
+            return
         self._close_trailer()
         if self.tvcast.active:   # mandando pra TV: o filme/episódio escolhido vai para a TV
             if not self.tvcast.start_vod(item, url, start or 0):
@@ -1717,7 +1881,7 @@ class MainWindow(QMainWindow):
 
     def _resume_pos(self, key):
         pos = self.cfg["resume"].get(key)
-        return float(pos[0]) if pos and pos[0] > 0 else 0.0
+        return float(pos[0]) if pos and pos[0] > 0 else float(self.intro_skip(key))
 
     def _save_resume(self, final=False):
         """Guarda onde parou no filme/episódio (some quando assiste até o fim)."""
@@ -1732,9 +1896,7 @@ class MainWindow(QMainWindow):
             resume[self.current.url] = [pos, length, time.time()]
         else:
             return
-        if len(resume) > 400:  # esquece os mais antigos
-            for k in sorted(resume, key=lambda k: resume[k][2])[:len(resume) - 400]:
-                resume.pop(k)
+        trim_resume(resume)
         self.vod["saved_at"] = time.monotonic()
 
     def _vod_tick(self):
@@ -2175,6 +2337,7 @@ class MainWindow(QMainWindow):
         elif now - self.last_progress > STALL_TIMEOUT:
             if not self.retried:  # uma tentativa de reconexão antes de desistir
                 self.retried = True
+                self.speed.run("travou")   # a culpa é da internet ou do link?
                 self.health.stalled(self.current.url)
                 self._set_status("↻ Reconectando…", "warn")
                 self.player.stop()
@@ -2597,7 +2760,11 @@ class MainWindow(QMainWindow):
         def refresh():
             if self.remote.running:
                 qr.setPixmap(qr_pixmap(self.remote.url(), 260))
-                url.setText(self.remote.url())
+                text = self.remote.url()
+                others = self.remote.other_urls()
+                if others:
+                    text += "<br><br>Não abriu no celular? Digite um destes no navegador dele:<br>" + "<br>".join(others)
+                url.setText(text)
             else:
                 qr.setPixmap(QPixmap())
                 qr.setText("Desligado")
@@ -2942,6 +3109,7 @@ class MainWindow(QMainWindow):
 
     def _stop_scheduled_recording(self, item):
         path = self.recorder.stop()
+        self._recording_done(path)
         self.rec_btn.setChecked(False)
         self.info_lbl.setText("")
         log.info("Gravação agendada terminou: %s (%s)", item["title"], path)
@@ -3076,6 +3244,57 @@ class MainWindow(QMainWindow):
             self._show_marquee(f"Canal {n} não existe nesta lista", timeout=2500)
             self._update_now_info()
 
+    # ================================================================ buscar pelo que foi falado
+    def _recording_done(self, path):
+        """Gravação terminou: a IA ouve para ela entrar na busca por fala."""
+        if path and self.cfg["fala_auto"]:
+            self.fala.add(path)
+
+    def open_fala(self):
+        if self._kids_block():
+            return
+        FalaDialog(self).exec()
+
+    def play_spoken(self, video, start):
+        """Da busca por fala: abre a gravação uns segundos antes do momento achado."""
+        name = os.path.splitext(os.path.basename(video))[0].replace("_", " ")
+        item = Channel(name=name, url=str(video), kind="movie")
+        self.play_ondemand(item, str(video), start=max(0.0, start - 3))
+        self.show_player()
+        self._info(f"🔎 Pulando para {self._fmt_clock(start)} — onde falaram o que você buscou.", 6)
+
+    # ================================================================ teste de internet
+    def _on_speed_result(self, res):
+        """Teste feito porque o canal travou: diz se a culpa é da internet e oferece um link mais leve."""
+        if res.get("reason") != "travou" or not self.current or self.vod or res.get("mbps") is None:
+            return
+        q = quality_of(self.current)
+        need, mbps = need_for(q), res["mbps"]
+        if mbps >= need:
+            self._info(f"📶 Sua internet está boa ({fmt_mbps(mbps)} Mb/s) — o travamento é do link do canal.", 8)
+            return
+        self._info(f"📶 Sua internet caiu para {fmt_mbps(mbps)} Mb/s — pouco para canal {q} (precisa uns "
+                   f"{need:.0f}). <a href='lighter' style='color:{T['accent']};text-decoration:none;"
+                   f"font-weight:700'>Tentar um link mais leve</a>", 25)
+
+    def _try_lighter_link(self):
+        """Troca para outro link do mesmo canal que caiba na velocidade medida (o melhor que couber)."""
+        ch = self.current
+        if not ch or self.vod:
+            return
+        if self.links.by_key is None:
+            self._set_status("↻ Procurando outro link deste canal…", "warn")
+            QApplication.processEvents()
+            self.links.build(self._link_files())
+        mbps = (self.speed.last or {}).get("mbps") or 0
+        alts = self.links.alternatives(ch, {self.stream[0]}, lambda u: self.status_of(u) == "dead")
+        if not alts:
+            return self._info("Não achei outro link deste canal nas suas listas.", 6)
+        fits = sorted((a for a in alts if need_for(quality_of(a)) <= mbps), key=lambda a: -need_for(quality_of(a)))
+        alt = fits[0] if fits else min(alts, key=lambda a: need_for(quality_of(a)))
+        self.play(ch, auto=True, force=True, stream=(alt.url, alt.opts))
+        self._info(f"↻ Trocando para um link {quality_of(alt)} deste canal…", 6)
+
     # ================================================================ foto e gravação
     def snapshot(self):
         if not self.current or not self.confirmed:
@@ -3092,6 +3311,7 @@ class MainWindow(QMainWindow):
         if self.recorder.active:
             ch, path = self.recorder.ch, self.recorder.stop()
             self.rec_btn.setChecked(False)
+            self._recording_done(path)
             if path:
                 self._info(f"Gravação de {ch.name} salva · <a href='{QUrl.fromLocalFile(str(path.parent)).toString()}'"
                            f" style='color:{T['accent']}'>abrir pasta</a>", 10)
@@ -3105,7 +3325,7 @@ class MainWindow(QMainWindow):
 
     def record_channel(self, ch):
         if self.recorder.active:
-            self.recorder.stop()
+            self._recording_done(self.recorder.stop())
         if self.current and ch.url == self.current.url and self.stream:
             ch = replace(ch, url=self.stream[0], opts=list(self.stream[1]))  # grava o link que está funcionando
         self.recorder.start(ch)
@@ -3129,20 +3349,43 @@ class MainWindow(QMainWindow):
         self.view.viewport().update()
         self.cfg.save()
 
+    def is_watched(self, ch):
+        """Filme/episódio já assistido até o fim (ou marcado à mão como visto)."""
+        pos = self.cfg["resume"].get(ch.url)
+        return bool(pos) and pos[0] == -1
+
     def _mark_watched(self, ch, watched=True):
         """"Já assisti": marca (ou desmarca) um filme/episódio como visto, sem precisar abrir.
         Visto = some das recomendações e da fileira Continuar assistindo."""
-        if watched:
-            length = (self.cfg["resume"].get(ch.url) or [0, 0, 0])[1] or 0
-            self.cfg["resume"][ch.url] = [-1, length, time.time()]
-            self._info(f"Marquei “{display_title(ch.name)}” como já assistido. 🍮", 5)
+        self.mark_watched_many([ch], watched)
+
+    def mark_watched_many(self, items, watched=True):
+        """Marca/desmarca vários de uma vez (temporada inteira, "todos até aqui"). Os horários sobem na ordem
+        da lista, para o "Continuar" saber qual foi o último visto."""
+        items = [ch for ch in items if ch is not None]
+        if not items:
+            return
+        resume, now = self.cfg["resume"], time.time()
+        for i, ch in enumerate(items):
+            if watched:
+                length = (resume.get(ch.url) or [0, 0, 0])[1] or 0
+                resume[ch.url] = [-1, length, now + i * 0.001]
+            else:
+                resume.pop(ch.url, None)
+        unmark = getattr(self, "_forget_bookmarks", None)
+        if not watched and unmark:
+            unmark(items)
+        name = display_title(items[0].name)
+        if len(items) == 1:
+            self._info(f"Marquei “{name}” como já assistido. 🍮" if watched else
+                       f"Desmarquei “{name}” — voltou a aparecer nas indicações.", 5)
         else:
-            self.cfg["resume"].pop(ch.url, None)
-            self._info(f"Desmarquei “{display_title(ch.name)}” — voltou a aparecer nas indicações.", 4)
+            self._info(f"Marquei {len(items)} episódios como já assistidos. 🍮" if watched else
+                       f"Desmarquei {len(items)} episódios.", 5)
         self.cfg.save()
         self.view.viewport().update()
         if getattr(self, "home", None) is not None:
-            self.home.refresh()
+            self.home.watched_changed()
 
     def _add_recent(self, ch):
         rec = [r for r in self.cfg["recents"] if r["url"] != ch.url]
@@ -3230,7 +3473,11 @@ class MainWindow(QMainWindow):
             st = self.status_of(c.url)
             q = int(re.sub(r"\D", "", c.quality) or 0)
             return (st == "ok", st != "dead", q)
+        extras = getattr(self, "_extra_urls", set())
+
         def key(c):
+            if c.url in extras:  # itens da minha_lista nunca somem por "repetidos"
+                return f"extra:{c.group}:{c.url}"
             if c.tvg_id:  # mesma emissora em outra qualidade: AajTak.in@SD = AajTak.in@HD
                 base, _, feed = c.tvg_id.lower().partition("@")
                 return f"id:{base}@{re.sub(r'(fhd|uhd|hd|sd|4k)$', '', feed)}"
@@ -3267,7 +3514,7 @@ class MainWindow(QMainWindow):
             for c in chans:
                 if c.url not in seen:
                     seen.add(c.url)
-                    if c.url not in self.scan_progress:
+                    if c.url not in self.scan_progress and not weblinks.is_web_page(c.url):
                         targets.append(c)
         if not resuming:
             self.scan_progress.begin()
@@ -3999,20 +4246,95 @@ class MainWindow(QMainWindow):
             if time.monotonic() - self._tv_saved_at > 15 and pos > 60:
                 self._tv_saved_at = time.monotonic()
                 done = pos > dur - 120 and pos / dur > 0.9
-                self.cfg["resume"][item.url] = [-1 if done else pos, dur, time.time()]
+                was = self.cfg["resume"].get(item.url)
+                if done or (was and was[0] == -1):   # já visto continua visto, mesmo revendo um pedaço
+                    if not (was and was[0] == -1):
+                        self.cfg["resume"][item.url] = [-1, dur, time.time()]
+                        self.cfg.save()
+                else:
+                    self.cfg["resume"][item.url] = [pos, dur, time.time()]
         elif state == "STOPPED" and last_dur and last_pos >= last_dur - 90:
             self._tv_played = (0.0, 0.0)
             self._tv_finished(item, last_dur)
+
+    def next_unwatched_after(self, ch):
+        """Próximo episódio da mesma série que você ainda não viu, depois deste (passa para a próxima
+        temporada). None se não for episódio de série ou se já viu todos os seguintes."""
+        if self.catalog is None:
+            return None
+        i = self.catalog.by_url.get(ch.url)
+        if i is None:
+            return None
+        path = self.catalog.path_of(self.catalog.channels[i])
+        if len(path) < 3 or not cat.is_title_level(path[:2]):
+            return None
+        eps = sorted(self.catalog.items(path[:3]), key=cat.episode_order)
+        at = next((k for k, c in enumerate(eps) if c.url == ch.url), None)
+        if at is None:
+            return None
+        return next((c for c in eps[at + 1:] if not self.is_watched(c)), None)
+
+    def series_key(self, url):
+        """Chave da série de um episódio (nome sem acento/maiúscula), ou "" se não for episódio de série."""
+        if self.catalog is None:
+            return ""
+        i = self.catalog.by_url.get(url)
+        if i is None:
+            return ""
+        path = self.catalog.path_of(self.catalog.channels[i])
+        if len(path) < 3 or not cat.is_title_level(path[:2]):
+            return ""
+        return cat.catalog_fold(path[2])
+
+    def intro_skip(self, url):
+        """Segundos da abertura a pular quando o episódio começa do zero (0 = não pula)."""
+        key = self.series_key(url)
+        if not key:
+            return 0
+        own = self.cfg.get("skip_intro") or {}
+        return int(own[key]) if key in own else SKIP_INTRO_DEFAULTS.get(key, 0)
+
+    def set_intro_skip(self, url, seconds):
+        key = self.series_key(url)
+        if not key:
+            return
+        own = dict(self.cfg.get("skip_intro") or {})
+        own[key] = int(seconds)
+        self.cfg["skip_intro"] = own
+        self.cfg.save()
+        self._info(f"⏭ Os episódios dessa série vão começar em {seconds // 60}:{seconds % 60:02d}, depois da abertura."
+                   if seconds else "Os episódios dessa série vão começar do início, com a abertura.", 7)
 
     def _tv_finished(self, item, dur):
         log.info("TV: %s terminou", item.name)
         self.cfg["resume"][item.url] = [-1, dur, time.time()]   # assistido
         self.cfg.save()
+        if getattr(self, "home", None) is not None:
+            self.home.watched_changed()
         if not self.cfg["sleep_after_tv"]:
+            nxt = self.next_unwatched_after(item) if getattr(item, "kind", "") == "episode" else None
+            if nxt is not None:
+                self._tv_next(item, nxt)
             return
         self._sleep_timer.start()
         self.blackout.start(f"“{item.name}” acabou. O PC vai dormir em {TV_SLEEP_SECONDS} segundos.\n"
                             "Aperte qualquer tecla ou clique para cancelar.", on_wake=self._tv_sleep_cancel)
+
+    def _tv_next(self, item, nxt):
+        """Episódio acabou na TV: em 5 s o próximo não visto começa lá, do ponto onde parou (se tiver)."""
+        m = cat.EPISODE_RE.search(nxt.name)
+        label = f"T{int(m.group(1))}:E{int(m.group(2))}" if m else display_title(nxt.name)
+        log.info("TV: próximo episódio não visto: %s", nxt.name)
+        self._info(f"📺 Próximo episódio que você não viu: {label} — começa na TV em 5 segundos.", 6)
+        self._show_marquee(f"Próximo: {label}", timeout=5000)
+
+        def go():
+            if self.tvcast.channel is not item:
+                return   # parou de mandar pra TV ou escolheu outra coisa nesse meio-tempo
+            vod = as_vod(nxt)
+            if not self.tvcast.start_vod(vod, vod.url, self.resume_start(vod)):
+                self._info("O próximo episódio não dá para mandar para a TV.", 6)
+        QTimer.singleShot(5000, go)
 
     def _tv_sleep_cancel(self):
         if self._sleep_timer.isActive():
@@ -4050,10 +4372,15 @@ class MainWindow(QMainWindow):
             self._open_stream(self.stream)
 
     def _on_tvcast_status(self, text, color):
+        if hasattr(self, "home"):
+            QTimer.singleShot(0, self.home.update_now_btn)   # "Passando na TV" na barra lateral
+        from .blackout import keep_pc_awake
+        keep_pc_awake(bool(text) and color != "bad")   # se o PC dormir, o filme na TV para
         if not text:
             self.cfg.save()   # onde parou no filme da TV
             self.tv_btn.setChecked(False)
             self.video.set_message("")
+            self._show_tv_panel(False)
             self._tv_muted = False
             set_btn_icon(self.play_btn, "play")
             self._ts_buttons()
@@ -4063,12 +4390,86 @@ class MainWindow(QMainWindow):
             self._tv_pc_vol0 = self.vol.value()
         if color == "bad":
             self.tv_btn.setChecked(False)
-        self.video.set_message(text + ("\nPause, volte, avance e mude o volume por aqui mesmo. Escolha outro canal "
-                                       "para trocar na TV, ou aperte o botão da TV para parar.\n🌙 Apague a tela do "
-                                       "PC com Ctrl+Shift+B (qualquer tecla volta)" + (" · 😴 o PC dorme quando o "
-                                       "filme acabar" if self.cfg["sleep_after_tv"] else "") + "."
-                                       if color == "ok" else ""))
+        tips = ("Pause, volte, avance e mude o volume por aqui mesmo. Escolha outro canal para trocar na TV, ou "
+                "aperte o botão da TV para parar.  🌙 Apague a tela do PC com Ctrl+Shift+B (qualquer tecla volta)"
+                + (" · 😴 o PC dorme quando o filme acabar" if self.cfg["sleep_after_tv"] else "") + ".")
+        shown = color == "ok" and self._show_tv_panel(True, text, tips)
+        if not shown:
+            self._show_tv_panel(False)
+            self.video.set_message(text + ("\n" + tips if color == "ok" else ""))
         self._info(text, 8)
+
+    def _show_tv_panel(self, on, status="", tips=""):
+        """Passando na TV: no lugar da tela preta do vídeo, capa, nome, sinopse e sugestões do que está na TV."""
+        ch = getattr(self.tvcast, "channel", None)
+        if on and (ch is None or not hasattr(self, "home")):
+            on = False
+        if on:
+            try:
+                if self.tv_panel is None:
+                    from .tvpanel import TvInfoPanel
+                    self.tv_panel = TvInfoPanel(self)
+                    self._player_lay.insertWidget(self._player_lay.indexOf(self.video) + 1, self.tv_panel, 1)
+                self.tv_panel.show_for(ch, status, tips)
+            except Exception as exc:  # noqa: BLE001 — se o painel falhar, fica a mensagem de sempre
+                print("painel da TV:", exc)
+                on = False
+        if self.tv_panel is not None:
+            self.tv_panel.setVisible(on)
+        self.video.setVisible(not on)
+        return on
+
+    # --- legenda em português para filme do PC (funciona também passando na TV)
+    _subjob = None
+
+    def _local_video(self):
+        """Caminho do filme do PC que está tocando (aqui ou na TV), ou ""."""
+        item = self.tvcast.channel if self.tvcast.active else self.current
+        url = str(getattr(item, "url", "") or "")
+        return url if url and not url.startswith(("http://", "https://")) and os.path.isfile(url) else ""
+
+    def generate_subtitles(self):
+        video = self._local_video()
+        if not video or (self._subjob and self._subjob.running):
+            return
+        from .subgen import SubtitleJob, progress_window
+        self._subjob = SubtitleJob(video, self)
+        item = self.tvcast.channel if self.tvcast.active else self.current
+        self._subwin = progress_window(self._subjob, getattr(item, "name", "") or os.path.basename(video))
+        self._subjob.finished.connect(lambda srt, err, v=video: self._subtitles_done(v, srt, err))
+        self._info("Gerando a legenda em português: acompanhe pela janelinha (pode continuar assistindo).", 10)
+        self._subjob.start()
+
+    def _subtitles_done(self, video, srt, err):
+        if err:
+            return self._info(f"Não deu para gerar a legenda: {err}", 12)
+        if self.tvcast.active and str(getattr(self.tvcast.channel, "url", "")) == video:
+            item, pos = self.tvcast.channel, int(self.tvcast.pos or 0)
+            self._info("Legenda pronta! Mandando o filme de novo para a TV, agora com legenda, do mesmo ponto.", 10)
+            self.tvcast.start_vod(item, video, pos)
+            return
+        if self.current is not None and str(self.current.url) == video:
+            try:
+                from pathlib import Path
+                self.player.add_slave(0, Path(srt).as_uri(), True)   # 0 = legenda
+            except Exception:  # noqa: BLE001
+                log.exception("Legenda: não deu para carregar no player")
+        self._info("Legenda em português pronta! Da próxima vez que abrir o filme, ela já aparece.", 10)
+
+    def restart_app(self):
+        """Fecha salvando tudo e abre de novo: carrega o código e as listas novas sem fechar na mão."""
+        if self.tvcast.active and QMessageBox.question(
+                self, "Reiniciar o Pudim", "Reiniciar para o vídeo que está passando na TV. Reiniciar mesmo assim?"
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        if self.recorder.active and QMessageBox.question(
+                self, "Reiniciar o Pudim", "Uma gravação está em andamento e vai parar. Reiniciar mesmo assim?"
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        self.restart_requested = True
+        log.info("Reiniciando a pedido do usuário")
+        self.close()
+        QApplication.instance().quit()
 
     def closeEvent(self, e):
         self.tvcast.stop()
@@ -4083,6 +4484,7 @@ class MainWindow(QMainWindow):
         self.subs_timer.stop()
         self._stop_caption_worker(wait=True)
         self.subs.close()
+        self.fala.stop()
         if self.recorder.active:
             self.recorder.stop()
         if self.mosaic:

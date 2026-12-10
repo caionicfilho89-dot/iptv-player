@@ -6,21 +6,26 @@ import random
 import re
 import time
 
-from PyQt6.QtCore import QAbstractListModel, QEvent, QModelIndex, QObject, QPointF, QRect, QRectF, QSize, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QFontMetrics, QLinearGradient, QPainter, QPainterPath, QPixmap
+from PyQt6.QtCore import QAbstractListModel, QEvent, QModelIndex, QObject, QPointF, QRect, QRectF, QSize, Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtGui import QColor, QDesktopServices, QFont, QFontMetrics, QLinearGradient, QPainter, QPainterPath, QPixmap
 from PyQt6.QtWidgets import (
     QApplication, QButtonGroup, QFrame, QHBoxLayout, QLabel, QLineEdit, QListView, QMessageBox, QPushButton, QScrollArea, QSizePolicy,
     QStackedWidget, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget,
 )
 
 from . import catalog as cat
+from .arrivals import DAYS as ARRIVED_DAYS
 from .catalog import CatalogNode, catalog_fold, display_title, media_is_video
-from .metadata import split_cast, stream_id
+from .metadata import hot_score, split_cast, stream_id
+from .m3u import Channel
+from .outside import OutsideLookup, justwatch_url
 from .net import LogoLoader
 from .theme import T, icon, icon_pixmap
 from .widgets import make_btn, set_btn_icon
 from .sportsview import SportsView
 from .banner import TodayBanner
+from .weather import WeatherChip
+from .pcstatus import PcChip
 
 ROW_MAX = 30          # cartões por fileira (o resto fica no "Ver tudo")
 QUALITY_RE = re.compile(r"\b(4k|uhd|fhd|hd|sd|leg|legendado|dublado|dual audio|\[l\])\b")
@@ -42,6 +47,7 @@ HERO_EVERY_MS = 9000
 # seções da barra lateral: chave, rótulo, ícone, caminho no catálogo
 SECTIONS = [
     ("home", "Início", "home", None),
+    ("arrived", "Chegaram agora", "sparkle", None),
     ("sports", "Jogos", "ball", None),
     ("live", "Ao vivo", "live", (cat.LIVE,)),
     ("movies", "Filmes", "film", (cat.MOVIES,)),
@@ -245,6 +251,9 @@ class CardDelegate(QStyledItemDelegate):
             x = r.left() + 7
             for b in cat.badges(ch):
                 x += self._badge(p, x, r.top() + 7, b, option.font) + 4
+            if video and win.is_watched(ch):   # já visto: apagadinho, para os que faltam saltarem aos olhos
+                p.fillRect(r, QColor(0, 0, 0, 120))
+                x += self._badge(p, x, r.top() + 7, "✓ VISTO", option.font, T["ok"]) + 4
             frac = page.progress_of(ch)
             if frac:
                 bar = QRect(r.left(), r.bottom() - 4, w, 5)
@@ -693,7 +702,11 @@ class ChipBar(QWidget):
         self.lay.addStretch(1)
         self.bar.setValue(0)
         if current is not None:   # o filtro escolhido aparece mesmo se estiver lá no fim da fileira
-            QTimer.singleShot(80, lambda b=current: self.area.ensureWidgetVisible(b, 120, 0))
+            def show_current(b=current):
+                from PyQt6 import sip
+                if not sip.isdeleted(b):   # a fileira pode ter sido refeita nesse meio-tempo
+                    self.area.ensureWidgetVisible(b, 120, 0)
+            QTimer.singleShot(80, show_current)
         QTimer.singleShot(0, self._arrows)
 
     def _step(self, direction):
@@ -763,7 +776,7 @@ class SectionView(QWidget):
         else:
             items = [catalog.channels[i] for i in node.indices]
             noun = "canais" if path[0] in (cat.LIVE, cat.RADIOS) else "títulos"
-        items = page.allowed(items)
+        items = page.by_score(page.allowed(items), path)
         wide = path[0] in (cat.LIVE, cat.RADIOS) or (path[0] == cat.ADULT and path[1:2] == ("Canais ao vivo",))
         grid, model = (self.grid_wide, self.model_wide) if wide else (self.grid, self.model)
         other = self.grid if wide else self.grid_wide
@@ -867,7 +880,10 @@ class SeriesView(QWidget):
                                text="  Baixar", icon_size=18)
         self.trailer_btn = make_btn("film", "Ver o trailer", self._play_trailer, kind="ghost",
                                     text="  Trailer", icon_size=18)
+        self.unseen_btn = make_btn("shuffle", "Sorteia um episódio que você ainda não assistiu", self._play_unseen,
+                                   kind="ghost", text="  Um que não vi", icon_size=18)
         btns.addWidget(self.play_btn)
+        btns.addWidget(self.unseen_btn)
         btns.addWidget(self.restart_btn)
         btns.addWidget(self.trailer_btn)
         btns.addWidget(self.fav_btn)
@@ -879,11 +895,26 @@ class SeriesView(QWidget):
         lay.addLayout(top)
         self.seasons = ChipBar()
         self.seasons.chosen.connect(lambda path: self._show_season(path))
-        lay.addWidget(self.seasons)
+        season_row = QHBoxLayout()
+        season_row.setSpacing(10)
+        season_row.addWidget(self.seasons, 1)
+        self.only_unseen = make_btn("check", "Mostrar só os episódios que você ainda não assistiu",
+                                    lambda: self._show_season(self.season) if self.season else None,
+                                    kind="ghost", text="  Só os que não vi", checkable=True, icon_size=16)
+        season_row.addWidget(self.only_unseen)
+        lay.addLayout(season_row)
+        self.watch_note = QLabel("Clique com o botão direito num episódio para marcar como visto — "
+                                 "ou marcar todos até ele de uma vez.", objectName="muted")
+        lay.addWidget(self.watch_note)
+        self.empty_note = QLabel("Você já viu todos os episódios desta temporada. 🍮", objectName="muted")
+        self.empty_note.hide()
+        lay.addWidget(self.empty_note)
         self.episodes, self.ep_model = _card_view(page, True, wrap=True)
         self.episodes.itemDelegate().episodes = True
         self.episodes.clicked.disconnect()
         self.episodes.clicked.connect(lambda idx: self._play_episode(idx.data(Qt.ItemDataRole.UserRole)))
+        self.episodes.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.episodes.customContextMenuRequested.connect(self._episode_menu)
         lay.addWidget(self.episodes, 1)
         self.more_row = CardRow(page, "Mais como este")   # filmes e séries com a história parecida (semantic.py)
         self.more_row.hide()
@@ -900,14 +931,20 @@ class SeriesView(QWidget):
         self.restart_btn.hide()
         self.episodes.show()
         self.more_row.hide()
+        self.only_unseen.show()
+        self.watch_note.show()
         first = page.catalog.first(node)
         provider = node.path[1] if node.path[0] == cat.SERIES else "Programa de TV"
         seasons = page.catalog.ordered_children(node, "name")
         self.kicker.setText(provider.upper())
         self.title.setText(display_title(node.label))
         n_seasons = sum(1 for s in seasons if s.label.startswith("Temporada"))
+        all_eps = page.catalog.items(node.path)
+        seen = sum(1 for ch in all_eps if page.win.is_watched(ch))
         parts = [f"{n_seasons} temporada{'s' if n_seasons != 1 else ''}" if n_seasons else "",
-                 f"{node.count} episódio{'s' if node.count != 1 else ''}"] + cat.badges(first)
+                 f"{node.count} episódio{'s' if node.count != 1 else ''}",
+                 f"✓ {seen} de {len(all_eps)} vistos" if seen else "nenhum marcado como visto"] + cat.badges(first)
+        self.unseen_btn.setVisible(seen < len(all_eps) and len(all_eps) > 1)
         info = page.meta.series_info(node.label) or {}
         if info.get("rating"):
             parts.insert(0, f"★ {info['rating']:.1f}")
@@ -921,7 +958,7 @@ class SeriesView(QWidget):
         self.play_btn.setText("  Continuar " + self._short(nxt) if nxt and page.progress_of(nxt) else
                               "  Assistir " + self._short(nxt) if nxt else "  Assistir")
         self._fav_state()
-        chips = [(s.label.replace("Temporada 0", "Temporada "), s.path) for s in seasons]
+        chips = [(self._season_label(s), s.path) for s in seasons]
         start = page.catalog.path_of(nxt)[:len(node.path) + 1] if nxt else seasons[0].path
         if len(chips) > 1:
             self.seasons.set_chips(chips, start)
@@ -937,6 +974,8 @@ class SeriesView(QWidget):
         self.movie, self.movie_ctx, self.node = ch, ctx, None
         self.seasons.hide()
         self.episodes.hide()
+        for w in (self.only_unseen, self.watch_note, self.empty_note, self.unseen_btn):
+            w.hide()
         self.dl_state()
         path = page.catalog.path_of(ch)
         self.kicker.setText((path[1] if len(path) > 1 else "Filme").upper())
@@ -1060,13 +1099,84 @@ class SeriesView(QWidget):
         p.end()
         self.poster.setPixmap(out)
 
-    def _show_season(self, path):
+    def _season_label(self, s):
+        """"Temporada 3 ✓" (toda vista) ou "Temporada 3 · 5/22" (parte vista)."""
+        label = s.label.replace("Temporada 0", "Temporada ")
+        eps = self.page.catalog.items(s.path)
+        seen = sum(1 for ch in eps if self.page.win.is_watched(ch))
+        if eps and seen == len(eps):
+            return label + "  ✓"
+        return f"{label}  ·  {seen}/{len(eps)}" if seen else label
+
+    def _show_season(self, path, keep_scroll=False):
         self.season = tuple(path)
         eps = sorted(self.page.catalog.items(path), key=cat.episode_order)
+        if self.only_unseen.isChecked():
+            eps = [ch for ch in eps if not self.page.win.is_watched(ch)]
+        self.empty_note.setVisible(self.only_unseen.isChecked() and not eps)
+        scroll = self.episodes.verticalScrollBar().value()
         self.ep_model.set_items(eps)
         self.episodes.setProperty("ctx", self.season)
         self.dl_state()
-        self.episodes.verticalScrollBar().setValue(0)
+        self.episodes.verticalScrollBar().setValue(scroll if keep_scroll else 0)
+
+    def refresh_watched(self):
+        """Depois de marcar/desmarcar: atualiza contagens, selos e o Continuar, sem sair da temporada."""
+        if self.node is None:
+            return
+        season, opened = self.season, self._opened_at
+        self.show_node(self.node)
+        self._opened_at = opened
+        if season:
+            self.seasons.set_chips([(self._season_label(s), s.path)
+                                    for s in self.page.catalog.ordered_children(self.node, "name")], season)
+            self._show_season(season, keep_scroll=True)
+
+    def _episode_menu(self, pos):
+        idx = self.episodes.indexAt(pos)
+        if not idx.isValid() or self.node is None:
+            return
+        from PyQt6.QtWidgets import QMenu
+        ch = idx.data(Qt.ItemDataRole.UserRole)
+        win = self.page.win
+        everything = sorted(self.page.catalog.items(self.node.path), key=cat.episode_order)
+        season = sorted(self.page.catalog.items(self.season), key=cat.episode_order) if self.season else []
+        upto = everything[:everything.index(ch) + 1] if ch in everything else [ch]
+        m = QMenu(self)
+        m.addAction(icon("play", "text", 16), "Assistir", lambda: self._play_episode(ch))
+        if win.is_watched(ch):
+            m.addAction(icon("refresh", "text", 16), "Marcar como não visto", lambda: win.mark_watched_many([ch], False))
+        else:
+            m.addAction(icon("check", "text", 16), "Marcar como visto", lambda: win.mark_watched_many([ch], True))
+        m.addSeparator()
+        short = self._short(ch) or "este"
+        m.addAction(icon("check", "text", 16), f"Já vi todos até {short} (desde o 1º episódio)",
+                    lambda: win.mark_watched_many([e for e in upto if not win.is_watched(e)] or upto, True))
+        if season:
+            m.addAction(icon("check", "text", 16), "Marcar a temporada inteira como vista",
+                        lambda: win.mark_watched_many([e for e in season if not win.is_watched(e)] or season, True))
+            m.addAction(icon("refresh", "text", 16), "Desmarcar a temporada inteira",
+                        lambda: win.mark_watched_many([e for e in season if win.is_watched(e)], False))
+        m.addSeparator()
+        m.addAction(icon("refresh", "text", 16), "Desmarcar a série inteira",
+                    lambda: win.mark_watched_many([e for e in everything if win.is_watched(e)], False))
+        if hasattr(win, "intro_skip"):
+            m.addSeparator()
+            now = win.intro_skip(ch.url)
+            sub = m.addMenu("Pular a abertura (série inteira)")
+            for secs, text in ((0, "Não pular"), (30, "30 segundos"), (35, "35 segundos"), (45, "45 segundos"), (60, "1 minuto"),
+                               (90, "1 min e 30"), (120, "2 minutos")):
+                a = sub.addAction(text, lambda s=secs: win.set_intro_skip(ch.url, s))
+                a.setCheckable(True)
+                a.setChecked(secs == now)
+        m.exec(self.episodes.viewport().mapToGlobal(pos))
+
+    def _play_unseen(self):
+        if self._just_opened() or self.node is None:
+            return
+        eps = [ch for ch in self.page.catalog.items(self.node.path) if not self.page.win.is_watched(ch)]
+        if eps:
+            self._play_episode(random.choice(eps))
 
     def _play_main(self):
         if self._just_opened():
@@ -1186,6 +1296,36 @@ class SearchView(QScrollArea):
         lay.setSpacing(22)
         self.title = QLabel("", objectName="h1")
         lay.addWidget(self.title)
+        # veredito em destaque: tem ou não tem no Pudim
+        self.verdict = QLabel("")
+        self.verdict.setWordWrap(True)
+        lay.addWidget(self.verdict)
+        # não tem: onde assistir oficialmente e filmes liberados (domínio público) do Internet Archive
+        self.outside_box = QWidget()
+        ol = QVBoxLayout(self.outside_box)
+        ol.setContentsMargins(6, 0, 0, 0)
+        ol.setSpacing(8)
+        ol.addWidget(QLabel("Onde assistir", objectName="rowTitle"))
+        jw = QHBoxLayout()
+        self.jw_btn = make_btn("globe", "Abre o JustWatch no navegador: mostra em quais serviços o título está",
+                               self._open_justwatch, kind="", text="  Ver onde assistir (Netflix, Prime, Globoplay, grátis…)")
+        jw.addWidget(self.jw_btn)
+        jw.addStretch(1)
+        ol.addLayout(jw)
+        ol.addWidget(QLabel("Filmes liberados (domínio público) — tocam aqui e na TV", objectName="rowTitle"))
+        self.free_status = QLabel("", objectName="muted")
+        ol.addWidget(self.free_status)
+        self.free_list = QVBoxLayout()
+        self.free_list.setSpacing(6)
+        ol.addLayout(self.free_list)
+        lay.addWidget(self.outside_box)
+        self.outside_box.hide()
+        self.query = ""
+        self.lookup = OutsideLookup(self)
+        self.lookup.found.connect(self._free_found)
+        self.lookup.video.connect(self._free_video)
+        self._lookup_timer = QTimer(self, singleShot=True, interval=900,
+                                    timeout=lambda: self.lookup.search(self.query))
         # atores e atrizes cujo nome bate com a busca: clicar mostra tudo da lista com a pessoa
         self.people_box = QWidget()
         pl = QVBoxLayout(self.people_box)
@@ -1248,8 +1388,77 @@ class SearchView(QScrollArea):
         self.topic_row.see_all_path = None
         self.topic_row._topic = query
         total += len(topic)
-        self.empty.setVisible(total == 0)
+        self.empty.setVisible(False)
+        self._show_verdict(query, found)
         self.verticalScrollBar().setValue(0)
+
+    # --- tem ou não tem no Pudim
+    def _show_verdict(self, query, found):
+        allowed = self.page.allowed
+        movies = len(allowed(found.get("movies", [])))
+        titles = len(allowed(found.get("titles", [])))
+        videos = len(allowed(found.get("videos", [])))
+        self.query = query
+        base = "border-radius:12px; padding:14px 18px; font-size:19px; font-weight:600; color:white;"
+        if movies + titles + videos:
+            parts = [f"{n} {w}" for n, w in ((movies, "filme" if movies == 1 else "filmes"),
+                                             (titles, "série/programa" if titles == 1 else "séries/programas"),
+                                             (videos, "vídeo" if videos == 1 else "vídeos")) if n]
+            self.verdict.setText(f"✓  TEM NO PUDIM — {', '.join(parts)} com “{query}” no nome")
+            self.verdict.setStyleSheet(base + "background:#1e7a46;")
+            self.outside_box.hide()
+            self._lookup_timer.stop()
+            self.lookup.cancel()
+            return
+        self.verdict.setText(f"✕  NÃO TEM NO PUDIM — nenhum filme ou série com “{query}” no nome"
+                             + ("" if self.page.win.cfg["kids"] else "\nVeja abaixo onde assistir."))
+        self.verdict.setStyleSheet(base + "background:#a3332b;")
+        if self.page.win.cfg["kids"]:   # modo infantil: não sugere nada de fora
+            self.outside_box.hide()
+            return
+        self.outside_box.show()
+        self._clear_free()
+        self.free_status.setText("Procurando no Internet Archive…")
+        self._lookup_timer.start()
+
+    def _clear_free(self):
+        while self.free_list.count():
+            w = self.free_list.takeAt(0).widget()
+            if w is not None:
+                w.deleteLater()
+
+    def _open_justwatch(self):
+        if self.query:
+            QDesktopServices.openUrl(QUrl(justwatch_url(self.query)))
+
+    def _free_found(self, token, results):
+        if token != self.lookup.token or not self.outside_box.isVisible():
+            return
+        self._clear_free()
+        if not results:
+            self.free_status.setText("Nenhum filme liberado com esse nome. Use o botão acima para ver onde assistir.")
+            return
+        self.free_status.setText("Clique para assistir no Pudim (se estiver mandando para a TV, vai para a TV):")
+        for ident, title, year in results:
+            text = f"  ▶  {title}" + (f" ({year})" if year and year not in title else "") + "  ·  Internet Archive"
+            b = make_btn("play", "Filme em domínio público no Internet Archive", None, kind="", text=text)
+            b.clicked.connect(lambda _=False, i=ident, t=title, y=year: self._play_free(i, t, y))
+            self.free_list.addWidget(b)
+
+    def _play_free(self, ident, title, year):
+        self.free_status.setText(f"Abrindo “{title}”…")
+        self._free_names = getattr(self, "_free_names", {})
+        self._free_names[ident] = f"{title} ({year})" if year and year not in title else title
+        self.lookup.resolve(ident, title)
+
+    def _free_video(self, ident, title, url):
+        name = getattr(self, "_free_names", {}).get(ident, title)
+        if not url:
+            self.free_status.setText(f"Não achei o arquivo de vídeo de “{name}”. Tente outro da lista.")
+            return
+        self.free_status.setText(f"Tocando “{name}”.")
+        ch = Channel(name=name, url=url, group="Filmes | Internet Archive", kind="movie")
+        self.page.win.play_ondemand(ch, url, info="Filme em domínio público (Internet Archive)")
 
 
 class ActorView(QWidget):
@@ -1388,6 +1597,10 @@ class BrowsePage(QWidget):
                                 kind="tool", icon_size=18)
         bl.addWidget(self.mic_btn)
         bl.addStretch(0)
+        self.weather = WeatherChip(win)   # previsão do tempo (clique: trocar cidade)
+        bl.addWidget(self.weather)
+        self.pc = PcChip(win)             # estado do PC (processador, memória, placa de vídeo)
+        bl.addWidget(self.pc)
         self.status = QLabel("", objectName="muted")
         bl.addWidget(self.status)
         self.offline_lbl = QPushButton("  Sem internet — ver o que está baixado", objectName="offlineBadge")
@@ -1451,7 +1664,8 @@ class BrowsePage(QWidget):
             label = b.property("label")
             b.setText("" if compact else "   " + label)
             b.setToolTip(label if compact else "")
-        self.now_btn.setText("" if compact else "   Assistindo agora")
+        self._compact_side = compact
+        self.update_now_btn()
 
     def update_views(self):
         for v in self.findChildren(QListView):
@@ -1640,9 +1854,24 @@ class BrowsePage(QWidget):
             if key == "adult" or (kids and key in ("radios", "live")):
                 visible = visible and not kids
             self.nav_btns[key].setVisible(visible)
+        self.nav_btns["arrived"].setVisible(bool(self._arrived_items()))
         self.refresh()
         if first:
             self.home_scroll.verticalScrollBar().setValue(0)
+
+    def by_score(self, items, path):
+        """Filmes, séries e programas: nota mais alta e cenas quentes primeiro (canais e Adultos ficam como estão;
+        no modo infantil, também)."""
+        if (not path or path[0] not in (cat.MOVIES, cat.SERIES, cat.VIDEOS) or self.win.cfg["kids"]
+                or self.win.cfg.get("sort_hot") is False):
+            return items
+        meta = self.meta
+
+        def score(e):
+            if isinstance(e, CatalogNode):
+                return hot_score(meta.series_info(e.label))
+            return hot_score(meta.movie_info(e, fetch=False))
+        return sorted(items, key=lambda e: -score(e))   # estável: empate segue a ordem da lista
 
     def allowed(self, items):
         """No modo infantil só passa o que é infantil/família."""
@@ -1690,7 +1919,16 @@ class BrowsePage(QWidget):
 
     def episode_text(self, ch):
         m = cat.EPISODE_RE.search(ch.name)
-        return cat.episode_label(ch), self._left(ch) or (f"Temporada {int(m.group(1))}" if m else "")
+        seen = "✓ Visto" if self.win.is_watched(ch) and not self.win.resume_of(ch) else ""
+        return cat.episode_label(ch), self._left(ch) or seen or (f"Temporada {int(m.group(1))}" if m else "")
+
+    def watched_changed(self):
+        """Marcou/desmarcou como visto: redesenha os cartões, a página da série e o Início."""
+        if self.stack.currentWidget() is self.series:
+            self.series.refresh_watched()
+        self.update_views()
+        if self.state == ("home",):
+            self.refresh()
 
     def _dl_note(self, ch):
         st, pct = self.win.offline.state(ch.url)
@@ -1737,19 +1975,27 @@ class BrowsePage(QWidget):
         return path[:2] if len(path) >= 2 else None
 
     def next_episode(self, node):
-        """Episódio para continuar: o que está no meio, ou o seguinte ao último assistido, ou o primeiro."""
+        """Episódio para continuar: o que está no meio, ou o primeiro ainda não visto depois do último
+        assistido (pulando os já marcados como vistos), ou o primeiro não visto da série."""
         eps = sorted(self.catalog.items(node.path), key=cat.episode_order)
+        if not eps:
+            return None
         resume = self.win.cfg["resume"]
-        best, best_t = None, 0
+        last, last_t, middle = None, 0, False
         for i, ch in enumerate(eps):
             pos = resume.get(ch.url)
             mine = self.win.resume_of(ch)   # marcador gravado a cada 5 s (mais recente que a configuração)
             if mine and (not pos or mine[2] > pos[2]):
                 pos = mine
-            if pos and pos[2] > best_t:
-                best_t = pos[2]
-                best = ch if pos[0] > 0 else (eps[i + 1] if i + 1 < len(eps) else ch)
-        return best or (eps[0] if eps else None)
+            if pos and pos[2] > last_t:
+                last, last_t, middle = i, pos[2], pos[0] > 0
+        if last is not None and middle:
+            return eps[last]
+        start = last + 1 if last is not None else 0
+        for ch in eps[start:] + eps[:start]:
+            if not self.win.is_watched(ch):
+                return ch
+        return eps[start] if start < len(eps) else eps[0]   # viu tudo: recomeça
 
     # --- Início
     def _home_rows(self):
@@ -1766,6 +2012,7 @@ class BrowsePage(QWidget):
                 seen_titles.add(path[:3])
             cont.append(ch)
         rows.append(("Continuar assistindo", cont, None, False))
+        rows.append(("Chegaram agora", self._arrived_items()[:ROW_MAX], ("__arrived",), False))
         got = [c for c, st, _p in win.offline.entries() if st == "concluido"]
         rows.append(("Baixados · assista sem internet", got, None, False))
         for title, items in win.recommender.rows():   # pelo seu gosto (recommend.py)
@@ -1795,10 +2042,12 @@ class BrowsePage(QWidget):
         for k in range(max(len(providers), len(genres))):
             if k < len(providers):
                 p = providers[k]
-                rows.append((f"Séries · {p.label}", catalog.ordered_children(p, "list")[:ROW_MAX], p.path, False))
+                best = self.by_score(catalog.ordered_children(p, "list"), p.path)
+                rows.append((f"Séries · {p.label}", best[:ROW_MAX], p.path, False))
             if k < len(genres):
                 g = genres[k]
-                rows.append((f"Filmes · {g.label}", [catalog.channels[i] for i in g.indices[:ROW_MAX]], g.path, False))
+                best = self.by_score([catalog.channels[i] for i in g.indices], g.path)
+                rows.append((f"Filmes · {g.label}", best[:ROW_MAX], g.path, False))
         if not movies and not series:   # só canais ao vivo (listas abertas): fileiras por tema
             rows += self._live_rows(br)
         shows = catalog.node(cat.TV_SHOWS)
@@ -1875,7 +2124,7 @@ class BrowsePage(QWidget):
 
     def refresh(self):
         """Remonta o Início (fileiras e destaque) com o catálogo e o que você assistiu."""
-        self.now_btn.setVisible(self.win.current is not None)
+        self.update_now_btn()
         if self.catalog is None:
             self.hero.set_slides([])
             return
@@ -1900,9 +2149,18 @@ class BrowsePage(QWidget):
             self.hero.set_slides(self._hero_slides(rows))
         self.banner.refresh()
 
+    def update_now_btn(self):
+        """Botão da barra lateral que volta ao player: aparece com algo tocando no PC ou passando na TV."""
+        on_tv = self.win.tvcast.active
+        label = "Passando na TV" if on_tv else "Assistindo agora"
+        self.now_btn.setVisible(on_tv or self.win.current is not None)
+        self.now_btn.setText("" if getattr(self, "_compact_side", False) else "   " + label)
+        self.now_btn.setToolTip("Voltar aos controles do que está passando na TV" if on_tv
+                                else "Voltar ao que está tocando")
+
     def refresh_light(self):
         """Só o que muda ao voltar do player (continuar assistindo, tocando agora)."""
-        self.now_btn.setVisible(self.win.current is not None)
+        self.update_now_btn()
         if self.catalog is not None and self.state == ("home",):
             self.refresh()
 
@@ -1923,6 +2181,8 @@ class BrowsePage(QWidget):
             self._check_nav(state[1])
         elif kind == "mylist":
             self._show_mylist()
+        elif kind == "arrived":
+            self._show_arrived()
         elif kind == "downloads":
             self._show_downloads()
         elif kind == "sports":
@@ -1963,6 +2223,8 @@ class BrowsePage(QWidget):
             return
         if key == "mylist":
             return self._go(("mylist",))
+        if key == "arrived":
+            return self._go(("arrived",))
         if key == "downloads":
             return self._go(("downloads",))
         if key == "sports":
@@ -1976,6 +2238,8 @@ class BrowsePage(QWidget):
         path = tuple(path)
         if path == ("__mylist",):
             return self._go(("mylist",))
+        if path == ("__arrived",):
+            return self._go(("arrived",))
         node = self.catalog.node(path)
         if node is None:
             return
@@ -1999,6 +2263,33 @@ class BrowsePage(QWidget):
         sec.model.set_items(self.allowed(items))
         self.stack.setCurrentWidget(sec)
         self.nav_btns["mylist"].setChecked(True)
+
+    def _arrived_items(self):
+        return self.win.arrivals.items(self.catalog)
+
+    def _show_arrived(self):
+        """Filmes e séries que entraram na assinatura nos últimos dias, os mais novos primeiro."""
+        items = self._arrived_items()
+        sec = self.section
+        sec.title.setText("Chegaram agora")
+        sec.count.setText(f"   {len(items)} filmes e séries dos últimos {ARRIVED_DAYS} dias" if items
+                          else "   Conferindo o que chegou na sua assinatura…")
+        sec.chips1.hide()
+        sec.chips2.hide()
+        sec.grid_wide.hide()
+        sec.grid.show()
+        sec.grid.setProperty("ctx", "Chegaram agora")
+        sec.model.set_items(self.allowed(items))
+        self.stack.setCurrentWidget(sec)
+        self.nav_btns["arrived"].setChecked(True)
+
+    def refresh_arrivals(self):
+        """As datas do "Chegaram agora" chegaram: mostra o botão e atualiza a tela aberta."""
+        self.nav_btns["arrived"].setVisible(bool(self._arrived_items()))
+        if self.state == ("arrived",):
+            self._show_arrived()
+        elif self.state == ("home",):
+            self.refresh()
 
     def back(self):
         if not self.history:

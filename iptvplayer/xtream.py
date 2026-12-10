@@ -70,6 +70,22 @@ _LIVE_RE = re.compile(r"(/(?:live|movie|series|timeshift)/)[^/]+/[^/]+/")
 _QUERY_RE = re.compile(r"(username|password)=[^&]*")
 
 
+def xmltv_url(url):
+    """Guia de programação da própria operadora (xmltv.php) a partir do link da conta: serve para o
+    get.php (lista M3U pronta, que vem sem o guia no cabeçalho) e para o player_api.php. "" se não der."""
+    try:
+        p = urllib.parse.urlsplit(url.strip())
+    except ValueError:
+        return ""
+    if not p.path.endswith(("/get.php", API)):
+        return ""
+    q = urllib.parse.parse_qs(p.query)
+    if "username" not in q or "password" not in q:
+        return ""
+    query = urllib.parse.urlencode({"username": q["username"][0], "password": q["password"][0]})
+    return f"{normalize_server(url)}/xmltv.php?{query}"
+
+
 def redact(url):
     """Tira usuário e senha do link antes de gravar no registro."""
     url = _LIVE_RE.sub(lambda m: m.group(1) + "***/***/", url)
@@ -171,7 +187,8 @@ def build_m3u(url):
             if s.get("stream_id") is None:
                 continue
             ext = _attr(s.get("container_extension")) or "mp4"
-            lines.append(f'#EXTINF:-1 x-kind="movie" tvg-logo="{_attr(s.get("stream_icon"))}" '
+            lines.append(f'#EXTINF:-1 x-kind="movie" x-added="{_num(s.get("added"))}" '
+                         f'tvg-logo="{_attr(s.get("stream_icon"))}" '
                          f'group-title="{_attr(groups.get(str(s.get("category_id")), ""))}",'
                          f'{_attr(s.get("name")) or "Filme"}')
             lines.append(f"{server}/movie/{u}/{p}/{s['stream_id']}.{ext}")
@@ -180,7 +197,9 @@ def build_m3u(url):
         for s in _items(base, "get_series", "séries"):
             if s.get("series_id") is None:
                 continue
-            lines.append(f'#EXTINF:-1 x-kind="series" tvg-logo="{_attr(s.get("cover"))}" '
+            # last_modified muda quando sai episódio novo: a série volta para "Chegaram agora"
+            added = _num(s.get("last_modified")) or _num(s.get("added"))
+            lines.append(f'#EXTINF:-1 x-kind="series" x-added="{added}" tvg-logo="{_attr(s.get("cover"))}" '
                          f'group-title="{_attr(groups.get(str(s.get("category_id")), ""))}",'
                          f'{_attr(s.get("name")) or "Série"}')
             lines.append(f"{base}&action=get_series_info&series_id={s['series_id']}")

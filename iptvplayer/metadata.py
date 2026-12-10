@@ -16,8 +16,10 @@ from PyQt6.QtCore import QObject, pyqtSignal
 
 from .catalog import catalog_fold, series_parts
 from .log import log
-from .paths import CACHE
+from .paths import BASE, CACHE
 
+# capa e sinopse dos filmes que o usuário pôs no Pudim (arquivos do PC): {link do arquivo: {plot, genre, …}}
+LOCAL_INFO_FILE = BASE / "minha_lista" / "info.json"
 SERIES_FILE = CACHE / "info_series.json"
 MOVIES_FILE = CACHE / "info_filmes.json"
 RECAP_DIR = CACHE / "recaps"          # sinopses por episódio (para o resumo "o que rolou até aqui")
@@ -80,6 +82,48 @@ TOPIC_ALIASES = {"droga": "drogas", "trafico": "drogas", "traficante": "drogas",
                  "corrida": "carros", "escravidao": "racismo", "fatos reais": "baseado em fatos reais",
                  "historia real": "baseado em fatos reais", "espiao": "espionagem", "espioes": "espionagem",
                  "romance": "amor", "pandemia": "apocalipse", "fim do mundo": "apocalipse"}
+
+
+# ordem dos filmes/séries: nota + "quente" (cenas de sexo, sensualidade), pela sinopse e pelo gênero
+HOT_STRONG = ["sexo", "sexual", "sexy", "erotic", "erotismo", "sensual", "luxuria", "nudez", "nua ", "nuas ",
+              "striptease", "stripper", "prostitut", "garota de programa", "garotas de programa", "acompanhante de luxo",
+              "bordel", "cabare", "orgia", "fetiche", "menage", "swing", "amante", "adulter", "infidel",
+              "extraconjugal", "caso amoroso", "seduz", "seduc", "sedutor", "femme fatale", "torrid", "tesao", "voyeur",
+              "gigolo", "dancarina", "triangulo amoroso", "affair", "noite de paixao", "obsessao sexual", "playboy"]
+HOT_WEAK = ["paixao", "apaixon", "desejo", "romance", "provocante", "ardente", "proibid", "intimidade", "traicao",
+            "atracao", "atraente", "beleza", "bonita", "linda", "musa", "modelo"]
+_HOT_STRONG_RE = re.compile(r"\b(" + "|".join(re.escape(w) for w in HOT_STRONG) + ")")
+_HOT_WEAK_RE = re.compile(r"\b(" + "|".join(re.escape(w) for w in HOT_WEAK) + ")")
+HOT_MAX = 4
+# história com menores de idade nunca conta como "quente"
+_MINOR_RE = re.compile(r"\b(adolescen|menor de idade|colegia|ninfeta|lolita|menina|crianca|garot[oa]s? de 1[0-7] anos"
+                       r"|1[0-7] anos|(treze|catorze|quatorze|quinze|dezesseis|dezessete) anos|teen|puberdade|ensino medio|escola|orientadora|virgindade)")
+
+
+def hot_level(info):
+    """0 a 4: quanto a sinopse e o gênero indicam cenas quentes."""
+    if not info:
+        return 0
+    genre = catalog_fold(info.get("genre") or "")
+    text = catalog_fold(info.get("plot") or "") + " "
+    if _MINOR_RE.search(text):
+        return 0
+    pts = 2 * len(set(_HOT_STRONG_RE.findall(text))) + len(set(_HOT_WEAK_RE.findall(text)))
+    if "erotic" in genre or "adult" in genre:
+        pts += 4
+    elif "romance" in genre:
+        pts += 1
+    return min(pts, HOT_MAX)
+
+
+def hot_score(info):
+    """Para ordenar: nota + até 6 pontos pelas cenas quentes. Sem informações fica no fim.
+    Nota 10 quase sempre é filme pouco conhecido com meia dúzia de votos: conta no máximo 9.
+    Filme ruim (nota abaixo de 6) ganha pouco com as cenas quentes, para não passar na frente dos bons."""
+    if not info:
+        return -1.0
+    rating = min(float(info.get("rating") or 0), 9.0)
+    return rating + hot_level(info) * (1.5 if rating >= 6 else 0.5)
 
 
 def topic_terms(query):
@@ -315,8 +359,26 @@ class MetaService(QObject):
             pass
         return out
 
+    def _local_info(self, url):
+        """Sinopse escrita à mão em minha_lista/info.json (relida quando o arquivo muda)."""
+        try:
+            mtime = LOCAL_INFO_FILE.stat().st_mtime
+        except OSError:
+            return None
+        if getattr(self, "_local_mtime", None) != mtime:
+            try:
+                raw = json.loads(LOCAL_INFO_FILE.read_text(encoding="utf8"))
+            except (OSError, ValueError):
+                raw = {}
+            self._local = {k: _clean(v) for k, v in raw.items() if isinstance(v, dict)}
+            self._local_mtime = mtime
+        return self._local.get(url)
+
     def movie_info(self, ch, fetch=True):
         """Informações do filme; se ainda não tem, busca em segundo plano (avisa por movie_ready)."""
+        local = self._local_info(ch.url)
+        if local:
+            return local
         sid = stream_id(ch.url) if self.owns(ch.url) or not self.account else ""
         if not sid:
             return None

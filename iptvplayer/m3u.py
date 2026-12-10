@@ -20,6 +20,7 @@ class Channel:
     catchup_source: str = ""  # modelo do link do que já passou ({utc}, {duration}, {Y}-{m}-{d}…)
     catchup_offset: int = 0   # fuso do servidor em segundos (para {Y}…{S})
     country: str = ""         # país (tvg-country), quando a lista informa
+    added: int = 0            # quando o filme/série entrou na conta Xtream (unix), para "Chegaram agora"
 
     @classmethod
     def from_dict(cls, d):
@@ -101,6 +102,7 @@ def parse_m3u_text(text):
                 catchup_source=attrs.get("catchup-source", ""),
                 catchup_offset=_int(attrs.get("x-catchup-offset")),
                 country=attrs.get("tvg-country", "").split(";")[0][:2],
+                added=_int(attrs.get("x-added")),
             ))
             info, opts = None, []
     return channels, header
