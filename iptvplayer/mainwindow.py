@@ -2760,7 +2760,11 @@ class MainWindow(QMainWindow):
         def refresh():
             if self.remote.running:
                 qr.setPixmap(qr_pixmap(self.remote.url(), 260))
-                url.setText(self.remote.url())
+                text = self.remote.url()
+                others = self.remote.other_urls()
+                if others:
+                    text += "<br><br>Não abriu no celular? Digite um destes no navegador dele:<br>" + "<br>".join(others)
+                url.setText(text)
             else:
                 qr.setPixmap(QPixmap())
                 qr.setText("Desligado")
